@@ -167,20 +167,40 @@ func lockDir(dir string) (*os.File, error) {
 }
 
 // openFlows opens the pinned flow table, creating it when absent. A table
-// pinned with another shape is replaced: its flows pass unprocessed.
+// pinned with another shape is replaced, once its replacement exists: its
+// flows pass unprocessed.
 func openFlows(cfg Config) (*ebpf.Map, error) {
 	spec := bpfc.FlowSpec(cfg.FlowTableSize)
 	spec.Pinning = ebpf.PinByName
 	opts := ebpf.MapOptions{PinPath: cfg.BPFFS}
 	m, err := ebpf.NewMapWithOptions(spec, opts)
 	if errors.Is(err, ebpf.ErrMapIncompatible) {
-		if rmErr := os.Remove(filepath.Join(cfg.BPFFS, spec.Name)); rmErr != nil {
-			return nil, errors.Join(err, rmErr)
-		}
-		m, err = ebpf.NewMapWithOptions(spec, opts)
+		m, err = replaceFlows(cfg, spec)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("flow table under %s: %w", cfg.BPFFS, err)
+	}
+	return m, nil
+}
+
+// replaceFlows creates a flow table and pins it over the incompatible one.
+// The old table stays pinned until the new one exists, so a creation that
+// fails (memory for a larger table) loses nothing.
+func replaceFlows(cfg Config, spec *ebpf.MapSpec) (*ebpf.Map, error) {
+	fresh := spec.Copy()
+	fresh.Pinning = ebpf.PinNone
+	m, err := ebpf.NewMap(fresh)
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(cfg.BPFFS, spec.Name)
+	if err := os.Remove(path); err != nil {
+		_ = m.Close()
+		return nil, err
+	}
+	if err := m.Pin(path); err != nil {
+		_ = m.Close()
+		return nil, err
 	}
 	return m, nil
 }

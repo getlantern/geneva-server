@@ -18,6 +18,8 @@ import (
 	"github.com/getlantern/geneva/strategy"
 	"golang.org/x/sys/unix"
 
+	"github.com/cilium/ebpf"
+
 	"github.com/getlantern/geneva-server/internal/bpfc"
 	"github.com/getlantern/geneva-server/internal/netdev"
 )
@@ -420,6 +422,44 @@ func TestDatapathSleep(t *testing.T) {
 	r.in(r.server, func() { honours, err = HonoursDelay("v0") })
 	if err != nil || honours {
 		t.Fatalf("after restore: %v %v", honours, err)
+	}
+	// An fq someone else installed is not removed.
+	if out, err := exec.Command("tc", "-n", r.server, "qdisc", "replace", "dev", "v0", "root", "handle", "1:", "fq").CombinedOutput(); err != nil {
+		t.Fatalf("tc: %v\n%s", err, out)
+	}
+	r.in(r.server, func() { err = RestoreFQ("v0") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.in(r.server, func() { honours, err = HonoursDelay("v0") })
+	if err != nil || !honours {
+		t.Fatalf("another fq was removed: %v %v", honours, err)
+	}
+}
+
+// TestDatapathFlowTableResize pins that a start with another table size
+// replaces the pinned table with one of the new size.
+func TestDatapathFlowTableResize(t *testing.T) {
+	r := newRig(t)
+	d := r.open(Config{FlowTableSize: 1024})
+	if err := d.Close(false); err != nil {
+		t.Fatal(err)
+	}
+	d = r.open(Config{FlowTableSize: 2048})
+	info, err := d.flows.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.MaxEntries != 2048 {
+		t.Fatalf("flow table has %d entries, want 2048", info.MaxEntries)
+	}
+	pinned, err := ebpf.LoadPinnedMap(filepath.Join(r.bpffs, string(bpfc.FlowMap)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pinned.Close() }()
+	if pi, err := pinned.Info(); err != nil || pi.MaxEntries != 2048 {
+		t.Fatalf("pinned table: %+v, %v", pi, err)
 	}
 }
 

@@ -18,6 +18,10 @@ const (
 	tcHRoot   = 0xffffffff
 	tcaKind   = 1
 	tcmsgSize = 20
+	// fqHandle is the handle InstallFQ gives its fq, 0x6e76: ("gv"), so
+	// RestoreFQ removes only that one and never an fq someone else put in
+	// its place.
+	fqHandle = 0x6e76 << 16
 )
 
 type qdisc struct {
@@ -82,7 +86,7 @@ func InstallFQ(iface string) error {
 			Type:  unix.RTM_NEWQDISC,
 			Flags: netlink.Request | netlink.Acknowledge | netlink.Create | netlink.Replace,
 		},
-		Data: append(tcmsg(ifc.Index, 0, tcHRoot), attrs...),
+		Data: append(tcmsg(ifc.Index, fqHandle, tcHRoot), attrs...),
 	})
 	if err != nil {
 		return fmt.Errorf("install fq on %s: %w", iface, err)
@@ -107,7 +111,7 @@ func RestoreFQ(iface string) error {
 		return err
 	}
 	root, ok := rootOf(qs)
-	if !ok || root.kind != "fq" {
+	if !ok || root.kind != "fq" || root.handle != fqHandle {
 		// Someone replaced it since; it is not ours to remove.
 		return nil
 	}
