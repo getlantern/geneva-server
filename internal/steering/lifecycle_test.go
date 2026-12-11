@@ -1364,11 +1364,17 @@ func TestStartRereadsTheRoot(t *testing.T) {
 		t.Fatal("start succeeded though the root could not be read")
 	}
 	h.host.stateErr = nil
+	if !h.host.offloadsOff {
+		t.Fatal("offloads not disabled before the failed start")
+	}
 	if err := h.c.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if !h.host.fq {
 		t.Fatal("a failed start removed the previous process's fq")
+	}
+	if h.host.offloadsOff {
+		t.Fatal("a failed start left the offloads it applied disabled")
 	}
 }
 

@@ -448,8 +448,8 @@ func TestDatapathSleep(t *testing.T) {
 	}
 }
 
-// TestDatapathFlowTableResize pins that a start with another table size
-// replaces the pinned table with one of the new size.
+// TestDatapathFlowTableResize pins that a start with another table size,
+// or another key or entry size, replaces the pinned table with its own.
 func TestDatapathFlowTableResize(t *testing.T) {
 	r := newRig(t)
 	d := r.open(Config{FlowTableSize: 1024})
@@ -523,6 +523,42 @@ func TestDatapathFlowTableResize(t *testing.T) {
 	}
 	if err := d.Close(false); err != nil {
 		t.Fatal(err)
+	}
+
+	// A table of the same capacity with another key or entry size, as an
+	// older build pinned, is replaced too.
+	renamePin = os.Rename
+	want := bpfc.FlowSpec(2048)
+	for name, mutate := range map[string]func(*ebpf.MapSpec){
+		"key size":   func(s *ebpf.MapSpec) { s.KeySize += 4 },
+		"entry size": func(s *ebpf.MapSpec) { s.ValueSize += 8 },
+	} {
+		old := want.Copy()
+		old.Pinning = ebpf.PinNone
+		mutate(old)
+		path := filepath.Join(r.bpffs, string(bpfc.FlowMap))
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		m, err := ebpf.NewMap(old)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if err := m.Pin(path); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		_ = m.Close()
+		d = r.open(Config{FlowTableSize: 2048})
+		info, err := d.flows.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.KeySize != want.KeySize || info.ValueSize != want.ValueSize {
+			t.Fatalf("%s: flow table key %d value %d, want %d %d", name, info.KeySize, info.ValueSize, want.KeySize, want.ValueSize)
+		}
+		if err := d.Close(false); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
