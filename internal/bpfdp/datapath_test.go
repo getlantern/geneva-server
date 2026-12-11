@@ -400,6 +400,12 @@ func TestDatapathSleep(t *testing.T) {
 	if err != nil || !honours || !mine {
 		t.Fatalf("installed fq: honours %v ours %v, %v", honours, mine, err)
 	}
+	// Found in place, as when it appears between a caller's look and
+	// InstallFQ's own: still ours.
+	r.in(r.server, func() { installed, err = InstallFQ("v0") })
+	if err != nil || !installed {
+		t.Fatalf("install over our fq: %v, %v", installed, err)
+	}
 	load(t, d, 1, `[TCP:flags:SA]-sleep{0.4}-| \/`)
 	if !d.Delays(1) {
 		t.Fatal("generation does not report a delay")

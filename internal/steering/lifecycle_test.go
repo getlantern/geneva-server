@@ -203,6 +203,8 @@ type fakeHost struct {
 	failReadback bool
 	// createRaced: someone else's fq appears and InstallFQ's create fails.
 	createRaced bool
+	// onRead runs after each FQState read.
+	onRead func()
 }
 
 func (h *fakeHost) configure(cfg *Config) {
@@ -226,6 +228,9 @@ func (h *fakeHost) configure(cfg *Config) {
 		return nil
 	}
 	cfg.FQState = func(string) (bool, bool, error) {
+		if h.onRead != nil {
+			defer h.onRead()
+		}
 		if h.stateErr != nil {
 			return false, false, h.stateErr
 		}
@@ -1327,6 +1332,46 @@ func TestLostFQAcknowledgmentKeepsOwnership(t *testing.T) {
 	}
 }
 
+// TestStartRereadsTheRoot pins that Start's reconciliation reads the root
+// again rather than trusting Start's first read, and that a failure of
+// that second read leaves an fq a previous process installed: its delayed
+// packets may still be waiting.
+func TestStartRereadsTheRoot(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t)
+	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
+	h.prepare(sleepy)
+	h.activate(sleepy)
+	// The operator's fq at Start's first read, gone by the second.
+	h.host.fq, h.host.honours = false, true
+	h.host.onRead = func() { h.host.honours, h.host.onRead = false, nil }
+	h.restart()
+	if !h.host.fq {
+		t.Fatal("start trusted a root that no longer honours delivery times")
+	}
+
+	// Our fq at the first read; the second fails.
+	h.host.onRead = func() {
+		h.host.stateErr = errors.New("list qdiscs: no buffer space available")
+		h.host.onRead = nil
+	}
+	flows := h.dp.flows
+	h.dp = newFakeDatapath()
+	h.dp.flows = flows
+	h.cfg.Datapath = h.dp
+	h.c = New(h.cfg, nil)
+	if err := h.c.Start(ctx); err == nil {
+		t.Fatal("start succeeded though the root could not be read")
+	}
+	h.host.stateErr = nil
+	if err := h.c.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !h.host.fq {
+		t.Fatal("a failed start removed the previous process's fq")
+	}
+}
+
 // TestFQIsNeverPersisted pins that installing fq writes no state beyond
 // the activation's own, and that the state never names it.
 func TestFQIsNeverPersisted(t *testing.T) {
@@ -1355,8 +1400,8 @@ func TestFQIsNeverPersisted(t *testing.T) {
 	}
 }
 
-// TestFQReadFailureAtStartChangesNothing pins that a start that cannot
-// read the root qdisc, and the shutdown after it, leave the state file,
+// TestFQReadFailureAtStartChangesNothing pins that a start whose first
+// read of the root qdisc fails, and the shutdown after it, leave the state file,
 // the pinned flows, the offloads and fq as they were.
 func TestFQReadFailureAtStartChangesNothing(t *testing.T) {
 	h := newHarness(t)

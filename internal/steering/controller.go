@@ -94,8 +94,9 @@ type Config struct {
 	// generation that sleeps needs. FQState reports whether the root
 	// honours delivery times and whether it is the fq InstallFQ installs.
 	FQState func(iface string) (honours, ours bool, err error)
-	// InstallFQ reports whether it installed fq; false when a root that
-	// honours delivery times appeared in the meantime.
+	// InstallFQ reports whether the root is then the fq it installs; false
+	// when someone else's root that honours delivery times appeared in the
+	// meantime.
 	InstallFQ func(iface string) (bool, error)
 	// RestoreFQ removes the root only when it is the fq InstallFQ
 	// installs.
@@ -206,9 +207,11 @@ type Controller struct {
 	fqUnneededSince time.Time
 	// closed fences lifecycle mutations once shutdown restored the host.
 	closed bool
-	swaps  uint64
-	epoch  string
-	loads  uint64
+	// started is set once Start completed.
+	started bool
+	swaps   uint64
+	epoch   string
+	loads   uint64
 	// persistFatal latches once durable state could not be written: no
 	// further transition is authorized until the process restarts.
 	persistFatal atomic.Bool
@@ -281,7 +284,7 @@ func New(cfg Config, log Logger) *Controller {
 // belong to, changes nothing: the state file, the pinned flows, the
 // offloads and the fq root stay as they are for a later start, and Close
 // leaves them too. A failure to apply the host settings later in Start is
-// not one of these: Close restores them.
+// not one of these: Close restores the offloads, and leaves fq.
 func (c *Controller) Start(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -301,7 +304,7 @@ func (c *Controller) Start(ctx context.Context) error {
 		if errors.As(err, &oe) {
 			// The offloads the state records, and the fq root, belong
 			// to the generations this process could not load.
-			c.offloads, c.fq, c.closed = nil, false, true
+			c.offloads, c.closed = nil, true
 			return fmt.Errorf("load adapter state: %w", err)
 		}
 		quarantined, quarantineErr := c.quarantineStateLocked()
@@ -335,20 +338,27 @@ func (c *Controller) Start(ctx context.Context) error {
 	if c.activeNew != 0 {
 		c.log.Infof("restored active generation %d", c.activeNew)
 	}
+	c.started = true
 	return nil
 }
 
 // Close restores the NIC offloads the controller changed, removes the fq
 // root it or a previous process installed, and refuses lifecycle changes
 // from then on. The caller detaches the datapath first. After a Start that
-// failed for an operational reason it does nothing.
+// failed for an operational reason it does nothing, and after any failed
+// Start it leaves fq: the packets in it may be a previous process's, and
+// the next start removes it once nothing sleeps.
 func (c *Controller) Close(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// A request still queued on the lock must not change the host after
 	// it is restored.
 	c.closed = true
-	return errors.Join(c.restoreFQLocked(), c.restoreOffloads(ctx))
+	var fqErr error
+	if c.started {
+		fqErr = c.restoreFQLocked()
+	}
+	return errors.Join(fqErr, c.restoreOffloads(ctx))
 }
 
 func (c *Controller) Descriptor() adapter.Descriptor {
@@ -989,7 +999,7 @@ func (c *Controller) ensureFQLocked() error {
 	if honours {
 		return nil
 	}
-	installed, err := c.cfg.InstallFQ(c.cfg.Iface)
+	ours, err := c.cfg.InstallFQ(c.cfg.Iface)
 	if err != nil {
 		// The kernel applies a request before acknowledging it, and the
 		// acknowledgment can be lost (ENOBUFS): look again. A root that
@@ -1004,11 +1014,11 @@ func (c *Controller) ensureFQLocked() error {
 		if !honours {
 			return err
 		}
-		installed = mine
+		ours = mine
 	}
-	if installed {
+	if ours {
 		c.fq = true
-		c.log.Infof("installed fq root qdisc on %s for delayed packets", c.cfg.Iface)
+		c.log.Infof("fq root qdisc on %s serves delayed packets", c.cfg.Iface)
 	}
 	return nil
 }

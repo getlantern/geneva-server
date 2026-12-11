@@ -59,8 +59,9 @@ func FQState(iface string) (honours, ours bool, err error) {
 }
 
 // InstallFQ puts fq at the interface's root in place of the kernel's
-// default, and reports whether it did. A root that already honours
-// delivery times is left alone (false); any other root configured outside
+// default, and reports whether the root is then the fq it installs. A root
+// that already honours delivery times is left alone, and reported as ours
+// only when it has our handle; any other root configured outside
 // geneva-server is an error. The request only creates: a root installed
 // after the check makes it fail rather than be replaced.
 func InstallFQ(iface string) (bool, error) {
@@ -79,8 +80,8 @@ func InstallFQ(iface string) (bool, error) {
 	}
 	root, ok := rootOf(qs)
 	if ok && honoursTstamp(root, qs) {
-		// Installed by someone else since the caller looked: it serves.
-		return false, nil
+		// Installed since the caller looked: it serves.
+		return isOurs(root), nil
 	}
 	if ok && root.handle != 0 {
 		return false, fmt.Errorf("root qdisc %s %x: on %s was configured outside geneva-server; a strategy that sleeps needs fq", root.kind, root.handle>>16, iface)
