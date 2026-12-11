@@ -94,7 +94,7 @@ Scope is **IPv4/TCP only** (no UDP, no IPv6), matching the library. It needs
   error. When the process exits for any reason, its tcx links close with it
   and traffic passes unprocessed; the flow table stays pinned under
   `--bpffs-dir`, so after a restart open connections continue on their
-  generation.
+  generation when the restart reloads it and keeps the table (see below).
 
 ## Modes
 
@@ -159,9 +159,11 @@ connection's 4-tuple, holding its generation, the client's ISN, FIN/RST bits
 and the time it last saw a packet (`--flow-table-size` entries, 262144 by
 default). A connection evicted from a full table passes unprocessed from then
 on; it is never given another generation's strategy. A start whose pinned table
-has another capacity (`--flow-table-size`) or key or entry size than the one it
-would create replaces the table before it reads any state, so every open
-connection passes unprocessed from then on.
+the kernel reports incompatible with the one it would create (another map type,
+flags, capacity (`--flow-table-size`), key size or entry size) replaces the
+table before it reads any state, so every open connection passes unprocessed
+from then on. So does a connection whose generation the restart could not
+reload (quarantined state): the start forgets its entry.
 
 A connection counts towards its generation's drain until it is reset (and
 sends nothing more), both sides have sent FIN, it has been half-closed and silent for two minutes, or it
@@ -200,8 +202,8 @@ successful activation clears it. A restart whose first read of the root qdisc
 fails, that cannot read the state or load a generation the state names for an
 operational reason (memory, permissions), or whose `--iface` is not the one the
 recorded offloads belong to, exits with an error and leaves the state file, the
-flow table, the offloads and fq for the next start; only a pinned table of
-another size has been replaced by then (see above). One that fails later,
+flow table, the offloads and fq for the next start; only an incompatible pinned
+table has been replaced by then (see above). One that fails later,
 applying the offloads or fq its generations need, tries to restore the
 offloads as it stops, logging any failure, and leaves fq for the next start to
 remove. Production

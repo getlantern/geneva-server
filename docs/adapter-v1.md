@@ -130,7 +130,9 @@ State durably stores the complete immutable artifact metadata, including the
 adapter protocol, schema, and exact required runtime name/version. Restart
 recompiles each artifact, validates it against the installed descriptor, and
 restores the active generation before attaching. The flow table is pinned
-under `--bpffs-dir`, so connections keep their generation across the restart;
+under `--bpffs-dir`, so connections keep their generation across the restart,
+unless the start replaces an incompatible table or cannot reload their
+generation;
 while no process is running nothing is attached and traffic passes untouched.
 Incompatible or corrupt state, or a strategy the verifier now rejects, is
 durably renamed to a quarantine file; the adapter remains reachable but
@@ -140,9 +142,10 @@ recovers it; Prepare and Verify do not clear unsafe health, only a successful
 activation does. A restart that cannot read the state or load a generation it
 names for an operational reason (memory, permissions) exits nonzero without
 changing the state file, the flow table or the host settings, so the next start
-resumes them; only a pinned flow table whose capacity (`--flow-table-size`) or
-key or entry size differs from the one the start would create is replaced,
-before the state is read.
+resumes them; only a pinned flow table the kernel reports incompatible with the
+one the start would create (another map type, flags, capacity
+(`--flow-table-size`), key size or entry size) is replaced, before the state is
+read.
 
 State replacement requires temporary-file sync, atomic rename, and containing-
 directory sync. A failure there is fatal: the process refuses further
