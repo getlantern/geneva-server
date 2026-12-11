@@ -391,9 +391,15 @@ func TestDatapathSleep(t *testing.T) {
 	if err != nil || honours {
 		t.Fatalf("default qdisc honours delay: %v %v", honours, err)
 	}
-	r.in(r.server, func() { _, err = InstallFQ("v0") })
-	if err != nil {
-		t.Fatal(err)
+	var installed bool
+	r.in(r.server, func() { installed, err = InstallFQ("v0") })
+	if err != nil || !installed {
+		t.Fatalf("install: %v, %v", installed, err)
+	}
+	var mine bool
+	r.in(r.server, func() { mine, err = OwnsFQ("v0") })
+	if err != nil || !mine {
+		t.Fatalf("installed fq not recognised as ours: %v, %v", mine, err)
 	}
 	r.in(r.server, func() { honours, err = HonoursDelay("v0") })
 	if err != nil || !honours {
@@ -427,7 +433,6 @@ func TestDatapathSleep(t *testing.T) {
 	if out, err := exec.Command("tc", "-n", r.server, "qdisc", "replace", "dev", "v0", "root", "handle", "1:", "fq").CombinedOutput(); err != nil {
 		t.Fatalf("tc: %v\n%s", err, out)
 	}
-	var installed bool
 	r.in(r.server, func() { installed, err = InstallFQ("v0") })
 	if err != nil || installed {
 		t.Fatalf("install over another fq: installed %v, %v", installed, err)
@@ -497,6 +502,27 @@ func TestDatapathFlowTableResize(t *testing.T) {
 	newMap = ebpf.NewMap
 	renamePin = func(string, string) error { return errors.New("killed") }
 	failedResize("rename")
+	if _, err := os.Stat(filepath.Join(r.bpffs, string(bpfc.FlowMap)+"_new")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed rename left the replacement pinned: %v", err)
+	}
+
+	// A replacement pinned by a process killed before the rename is
+	// removed by the next start, which keeps the compatible table.
+	orphan, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Hash, KeySize: 4, ValueSize: 4, MaxEntries: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := orphan.Pin(filepath.Join(r.bpffs, string(bpfc.FlowMap)+"_new")); err != nil {
+		t.Fatal(err)
+	}
+	_ = orphan.Close()
+	d = r.open(Config{FlowTableSize: 2048})
+	if _, err := os.Stat(filepath.Join(r.bpffs, string(bpfc.FlowMap)+"_new")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("orphaned replacement still pinned: %v", err)
+	}
+	if err := d.Close(false); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestDatapathFlowsSurviveReopen(t *testing.T) {

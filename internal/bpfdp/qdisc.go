@@ -97,10 +97,39 @@ func InstallFQ(iface string) (bool, error) {
 		Data: append(tcmsg(ifc.Index, fqHandle, tcHRoot), attrs...),
 	})
 	if err != nil {
+		// The kernel applies a request before acknowledging it, and the
+		// acknowledgment itself can fail (ENOBUFS): look.
+		if qs, lerr := listQdiscs(c, ifc.Index); lerr == nil {
+			if root, ok := rootOf(qs); ok && ours(root) {
+				return true, nil
+			}
+		}
 		return false, fmt.Errorf("install fq on %s: %w", iface, err)
 	}
 	return true, nil
 }
+
+// OwnsFQ reports whether the interface's root is the fq InstallFQ
+// installed.
+func OwnsFQ(iface string) (bool, error) {
+	ifc, err := net.InterfaceByName(iface)
+	if err != nil {
+		return false, err
+	}
+	c, err := rtnl()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = c.Close() }()
+	qs, err := listQdiscs(c, ifc.Index)
+	if err != nil {
+		return false, err
+	}
+	root, ok := rootOf(qs)
+	return ok && ours(root), nil
+}
+
+func ours(q qdisc) bool { return q.kind == "fq" && q.handle == fqHandle }
 
 // RestoreFQ deletes the fq root InstallFQ installed, which brings back the
 // kernel's default qdisc.
@@ -119,7 +148,7 @@ func RestoreFQ(iface string) error {
 		return err
 	}
 	root, ok := rootOf(qs)
-	if !ok || root.kind != "fq" || root.handle != fqHandle {
+	if !ok || !ours(root) {
 		// Someone replaced it since; it is not ours to remove.
 		return nil
 	}

@@ -96,6 +96,8 @@ type Config struct {
 	// InstallFQ reports whether it installed fq; false when a root that
 	// honours delivery times appeared in the meantime.
 	InstallFQ func(iface string) (bool, error)
+	// OwnsFQ reports whether the root is the fq InstallFQ installed.
+	OwnsFQ    func(iface string) (bool, error)
 	RestoreFQ func(iface string) error
 	// Now is the clock; it defaults to time.Now.
 	Now func() time.Time
@@ -246,6 +248,9 @@ func New(cfg Config, log Logger) *Controller {
 	}
 	if cfg.HonoursDelay == nil {
 		cfg.HonoursDelay = bpfdp.HonoursDelay
+	}
+	if cfg.OwnsFQ == nil {
+		cfg.OwnsFQ = bpfdp.OwnsFQ
 	}
 	if cfg.InstallFQ == nil {
 		cfg.InstallFQ = bpfdp.InstallFQ
@@ -971,7 +976,17 @@ func (c *Controller) ensureFQLocked() error {
 		return fmt.Errorf("read qdisc of %s: %w", c.cfg.Iface, err)
 	}
 	if ok {
-		return nil
+		if !c.fq {
+			return nil
+		}
+		// Recorded as ours: still ours, or replaced by someone else while
+		// this process was down?
+		mine, err := c.cfg.OwnsFQ(c.cfg.Iface)
+		if err != nil || mine {
+			return err
+		}
+		c.fq = false
+		return c.persistLocked()
 	}
 	verb := "reinstalled"
 	if !c.fq {
@@ -1306,8 +1321,9 @@ func validInterfaceName(name string) bool {
 	if name == "" || len(name) >= 16 || name == "." || name == ".." {
 		return false
 	}
-	for _, r := range name {
-		if r == '/' || r == ':' || r == ' ' || r == '\t' || r == '\n' || r == '\v' || r == '\f' || r == '\r' {
+	for i := 0; i < len(name); i++ {
+		switch name[i] {
+		case 0, '/', ':', ' ', '\t', '\n', '\v', '\f', '\r', 0xa0: // the kernel's isspace includes 0xa0
 			return false
 		}
 	}

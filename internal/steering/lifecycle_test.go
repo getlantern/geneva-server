@@ -220,6 +220,7 @@ func (h *fakeHost) configure(cfg *Config) {
 		return nil
 	}
 	cfg.HonoursDelay = func(string) (bool, error) { return h.honours || h.fq, nil }
+	cfg.OwnsFQ = func(string) (bool, error) { return h.fq, nil }
 	cfg.InstallFQ = func(string) (bool, error) {
 		if h.raced {
 			h.honours = true
@@ -1375,6 +1376,7 @@ func TestMalformedOwnershipIsQuarantined(t *testing.T) {
 	for name, mutate := range map[string]func(*persistedState){
 		"offloads without interface": func(s *persistedState) { s.Offloads = &netdev.Original{} },
 		"impossible interface name":  func(s *persistedState) { s.FQ = "eth/0" },
+		"interface name with NUL":    func(s *persistedState) { s.FQ = "eth0\x00" },
 		"owners disagree": func(s *persistedState) {
 			s.Offloads = &netdev.Original{Interface: "eth0"}
 			s.FQ = "eth1"
@@ -1422,5 +1424,22 @@ func TestRacedFQIsNotOwned(t *testing.T) {
 	}
 	if strings.Contains(string(b), "fq_interface") {
 		t.Fatalf("someone else's fq persisted as ours:\n%s", b)
+	}
+}
+
+// TestReplacedFQIsDisowned pins that an fq recorded as ours that someone
+// replaced while the process was down is not claimed on restart.
+func TestReplacedFQIsDisowned(t *testing.T) {
+	h := newHarness(t)
+	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
+	h.prepare(sleepy)
+	h.activate(sleepy)
+	h.host.fq, h.host.honours = false, true // the operator's fq now
+	h.restart()
+	if h.c.State().FQInstalled {
+		t.Fatal("someone else's fq claimed on restart")
+	}
+	if b, _ := os.ReadFile(h.state); strings.Contains(string(b), "fq_interface") {
+		t.Fatalf("stale fq ownership kept:\n%s", b)
 	}
 }
