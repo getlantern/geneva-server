@@ -159,11 +159,11 @@ connection's 4-tuple, holding its generation, the client's ISN, FIN/RST bits
 and the time it last saw a packet (`--flow-table-size` entries, 262144 by
 default). A connection evicted from a full table passes unprocessed from then
 on; it is never given another generation's strategy. A start whose pinned table
-the kernel reports incompatible with the one it would create (another map type,
-flags, capacity (`--flow-table-size`), key size or entry size) replaces the
-table before it reads any state, so every open connection passes unprocessed
-from then on. So does a connection whose generation the restart could not
-reload (quarantined state): the start forgets its entry.
+differs from the one it would create (map type, flags, capacity
+(`--flow-table-size`), key size or entry size) replaces the table before it
+reads any state, so every open connection passes unprocessed from then on. So
+does a connection whose entry the start's sweep removes: one that has ended, or
+whose generation the start did not reload (quarantined or missing state).
 
 A connection counts towards its generation's drain until it is reset (and
 sends nothing more), both sides have sent FIN, it has been half-closed and silent for two minutes, or it

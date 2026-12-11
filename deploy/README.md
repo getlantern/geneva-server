@@ -238,9 +238,10 @@ at the next start, so open connections pass unprocessed after it.
 
 The flow table is pinned, so it outlives the process: after a restart or
 upgrade, open connections continue on their generation, unless the new process
-cannot reload that generation (its state is quarantined, for example after a
-runtime version change) or replaces a table the kernel reports incompatible
-(another map type, flags, capacity, key size or entry size). While no process
+replaces a table that differs from its own (map type, flags, capacity, key size
+or entry size), or its start sweep removes their entry: one that has ended, or
+whose generation it did not reload (state missing, or quarantined, for example
+after a runtime version change). While no process
 is running, nothing is attached and traffic passes untouched. A second process
 cannot attach over the same `--bpffs-dir`; the directory is held under an
 exclusive lock and the second one exits with an error.
