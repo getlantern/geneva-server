@@ -31,6 +31,7 @@ func (m *memDatapath) SetActive(id uint32) error                      { m.active
 func (*memDatapath) Delays(uint32) bool                               { return false }
 func (m *memDatapath) Unload(id uint32) error                         { delete(m.loaded, id); return nil }
 func (*memDatapath) FlowCounts(time.Duration) (map[uint32]int, error) { return map[uint32]int{}, nil }
+func (*memDatapath) Retained() (map[uint32]int, error)                { return map[uint32]int{}, nil }
 func (*memDatapath) Counters(uint32) (bpfdp.Counters, bool, error) {
 	return bpfdp.Counters{}, true, nil
 }

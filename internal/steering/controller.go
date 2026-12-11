@@ -53,6 +53,9 @@ type Datapath interface {
 	Delays(id uint32) bool
 	// FlowCounts counts each generation's live flows.
 	FlowCounts(idleAfter time.Duration) (map[uint32]int, error)
+	// Retained counts each generation's flow table entries, ended ones
+	// included.
+	Retained() (map[uint32]int, error)
 	// Counters reads generation id's packet counters.
 	Counters(id uint32) (bpfdp.Counters, bool, error)
 	// Total sums the counters of every generation ever loaded.
@@ -184,9 +187,11 @@ type Controller struct {
 	failure  string
 	offloads *netdev.Original
 	fq       bool
-	// hostSteering is whether, at the last host reconciliation, a
-	// generation that acts on packets could still receive them.
+	// hostSteering and hostDelays are whether, at the last host
+	// reconciliation, a generation that acts on packets, or one that
+	// delays them, could still receive them.
 	hostSteering bool
+	hostDelays   bool
 	// closed fences lifecycle mutations once shutdown restored the host.
 	closed bool
 	swaps  uint64
@@ -623,7 +628,7 @@ func (c *Controller) deactivateLocked(ctx context.Context) error {
 func (c *Controller) Drain(ctx context.Context, identity adapter.ArtifactIdentity) (adapter.DrainResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := c.mutableLocked(ctx); err != nil {
 		return adapter.DrainResult{}, err
 	}
 	id, gen, err := c.generationForIdentityLocked(identity)
@@ -653,7 +658,28 @@ func (c *Controller) Drain(ctx context.Context, identity adapter.ArtifactIdentit
 			return adapter.DrainResult{}, err
 		}
 	}
+	// A generation that drained with no flow left no longer needs the host
+	// settings.
+	if err := c.refreshHostLocked(ctx); err != nil {
+		return adapter.DrainResult{}, err
+	}
 	return adapter.DrainResult{Complete: n == 0, RemainingConnections: uint64(n)}, nil
+}
+
+// Sweep deletes the flow table entries of ended connections and of
+// unloaded generations, and restores the host settings once no generation
+// that needs them has a flow left.
+func (c *Controller) Sweep(ctx context.Context) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, err := c.dp.Sweep()
+	if err != nil {
+		return n, fmt.Errorf("sweep flow table: %w", err)
+	}
+	if c.mutableLocked(ctx) != nil {
+		return n, nil
+	}
+	return n, c.refreshHostLocked(ctx)
 }
 
 // GarbageCollect unloads every generation that is neither active,
@@ -846,11 +872,12 @@ func actsOnPackets(gens []*generationState) bool {
 }
 
 // hostGenerationsLocked is every generation that can still receive
-// packets: the serving ones, and drained ones whose idle connections are
-// still in the flow table and would run their programs if they resumed.
-// When the flow table cannot be read, every loaded generation counts.
+// packets: the serving ones, and drained ones with any entry left in the
+// flow table, an idle connection or one that ended and is not swept yet,
+// whose packets would still run their programs. When the flow table cannot
+// be read, every loaded generation counts.
 func (c *Controller) hostGenerationsLocked() []*generationState {
-	counts, err := c.dp.FlowCounts(0)
+	counts, err := c.dp.Retained()
 	out := make([]*generationState, 0, len(c.generations))
 	for id, g := range c.generations {
 		if g.Phase == PhaseActive || g.Phase == PhaseDraining || err != nil || counts[id] > 0 {
@@ -864,21 +891,43 @@ func (c *Controller) hostGenerationsLocked() []*generationState {
 // generations that can receive packets: offloads off while any acts on
 // packets, fq while any sleeps; both restored once none does.
 func (c *Controller) reconcileHostLocked(ctx context.Context) error {
-	var errs []error
+	return c.applyHostLocked(ctx, c.hostGenerationsLocked())
+}
+
+// refreshHostLocked reconciles the host when the generations that can
+// receive packets need other settings than at the last reconciliation,
+// as when their last flow ended.
+func (c *Controller) refreshHostLocked(ctx context.Context) error {
 	gens := c.hostGenerationsLocked()
+	steering, delays := actsOnPackets(gens), c.delaysLocked(gens)
+	// A setting still owned but no longer needed is one an earlier
+	// restore failed to give back.
+	if steering == c.hostSteering && delays == c.hostDelays &&
+		(steering || c.offloads == nil) && (delays || !c.fq) {
+		return nil
+	}
+	return c.applyHostLocked(ctx, gens)
+}
+
+func (c *Controller) delaysLocked(gens []*generationState) bool {
+	for _, g := range gens {
+		if c.dp.Delays(g.ID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Controller) applyHostLocked(ctx context.Context, gens []*generationState) error {
+	var errs []error
 	c.hostSteering = actsOnPackets(gens)
 	if c.hostSteering {
 		errs = append(errs, c.ensureOffloadsDown(ctx))
 	} else {
 		errs = append(errs, c.restoreOffloads(ctx))
 	}
-	delays := false
-	for _, g := range gens {
-		if c.dp.Delays(g.ID) {
-			delays = true
-		}
-	}
-	if delays {
+	c.hostDelays = c.delaysLocked(gens)
+	if c.hostDelays {
 		errs = append(errs, c.ensureFQLocked())
 	} else {
 		errs = append(errs, c.restoreFQLocked())

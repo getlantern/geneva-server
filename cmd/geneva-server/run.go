@@ -109,7 +109,7 @@ func runServer(o *runCmd) (runResult error) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				if _, err := dp.Sweep(); err != nil {
+				if _, err := ctrl.Sweep(ctx); err != nil {
 					log.Error("flow table sweep failed", "err", err)
 				}
 			}

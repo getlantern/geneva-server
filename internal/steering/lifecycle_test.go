@@ -51,6 +51,7 @@ type fakeDatapath struct {
 	active    uint32
 	flows     map[uint32]int
 	idle      map[uint32]int // flows past any drain idle timeout
+	closing   map[uint32]int // reset flows the sweep has not deleted yet
 	counters  map[uint32]bpfdp.Counters
 	attached  bool
 	swept     int
@@ -63,7 +64,7 @@ type fakeDatapath struct {
 func newFakeDatapath() *fakeDatapath {
 	return &fakeDatapath{
 		loaded: map[uint32]*strategy.Strategy{}, flows: map[uint32]int{}, idle: map[uint32]int{},
-		counters: map[uint32]bpfdp.Counters{}, loadFail: map[uint32]error{},
+		closing: map[uint32]int{}, counters: map[uint32]bpfdp.Counters{}, loadFail: map[uint32]error{},
 	}
 }
 
@@ -92,6 +93,7 @@ func (f *fakeDatapath) Remove(id uint32) error {
 	delete(f.loaded, id)
 	delete(f.flows, id)
 	delete(f.idle, id)
+	delete(f.closing, id)
 	f.events = append(f.events, fmt.Sprintf("remove %d", id))
 	return nil
 }
@@ -103,6 +105,14 @@ func (f *fakeDatapath) Unload(id uint32) error {
 	delete(f.loaded, id)
 	f.events = append(f.events, fmt.Sprintf("unload %d", id))
 	return nil
+}
+
+func (f *fakeDatapath) Retained() (map[uint32]int, error) {
+	out, _ := f.FlowCounts(0)
+	for id, n := range f.closing {
+		out[id] += n
+	}
+	return out, nil
 }
 
 func (f *fakeDatapath) SetActive(id uint32) error {
@@ -158,7 +168,11 @@ func (f *fakeDatapath) Sweep() (int, error) {
 			delete(f.flows, id)
 		}
 	}
-
+	// Every reset flow is past its grace period by the next sweep.
+	for id, c := range f.closing {
+		n += c
+		delete(f.closing, id)
+	}
 	f.swept++
 	return n, nil
 }
@@ -845,10 +859,11 @@ func TestGarbageCollectRetryRestoresHost(t *testing.T) {
 	if err := h.c.DeactivateForNewConnections(ctx, one.Identity()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.c.Drain(ctx, one.Identity()); err != nil {
-		t.Fatal(err)
-	}
 	h.host.restoreErr = errors.New("ethtool failed")
+	// The drain that leaves no generation needing the host restores it.
+	if _, err := h.c.Drain(ctx, one.Identity()); err == nil {
+		t.Fatal("drain hid the failed restore")
+	}
 	if err := h.c.GarbageCollect(ctx, nil); err == nil {
 		t.Fatal("GC hid the failed restore")
 	}
@@ -1073,5 +1088,78 @@ func TestRejectedLoadIsInvalidArtifact(t *testing.T) {
 	err = h.c.Prepare(context.Background(), lifecycleArtifact(t, "one", genOneDNA))
 	if err == nil || errors.Is(err, engine.ErrInvalidStrategy) {
 		t.Fatalf("prepare: %v, want an operational error", err)
+	}
+}
+
+func TestCloseFencesDrain(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	one := lifecycleArtifact(t, "one", genOneDNA)
+	two := lifecycleArtifact(t, "two", genTwoDNA)
+	h.prepare(one)
+	h.activate(one)
+	h.prepare(two)
+	h.activate(two)
+	h.dp.flows[h.id(one)] = 0
+	before, err := os.ReadFile(h.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.c.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.c.Drain(ctx, one.Identity()); err == nil {
+		t.Fatal("drain accepted after close")
+	}
+	after, err := os.ReadFile(h.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close restored the host and persisted that; the drain changed no
+	// phase.
+	var b, a persistedState
+	if err := json.Unmarshal(before, &b); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(after, &a); err != nil {
+		t.Fatal(err)
+	}
+	for i := range a.Generations {
+		if a.Generations[i].Phase != b.Generations[i].Phase {
+			t.Fatalf("generation %d phase %s after close, was %s", a.Generations[i].ID, a.Generations[i].Phase, b.Generations[i].Phase)
+		}
+	}
+}
+
+// TestResetFlowsKeepHostSettings pins that a reset connection whose entry
+// the sweep has not deleted yet keeps the host settings its generation
+// needs, and that the sweep that deletes the last one restores them.
+func TestResetFlowsKeepHostSettings(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
+	h.prepare(sleepy)
+	h.activate(sleepy)
+	if err := h.c.DeactivateForNewConnections(ctx, sleepy.Identity()); err != nil {
+		t.Fatal(err)
+	}
+	h.dp.closing[h.id(sleepy)] = 1
+	res, err := h.c.Drain(ctx, sleepy.Identity())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Complete {
+		t.Fatalf("drain %+v: a reset connection held it open", res)
+	}
+	if !h.host.offloadsOff || !h.host.fq || !h.c.State().Steering {
+		t.Fatalf("host settings dropped under a reset flow: offloads off %v fq %v steering %v",
+			h.host.offloadsOff, h.host.fq, h.c.State().Steering)
+	}
+	if n, err := h.c.Sweep(ctx); err != nil || n != 1 {
+		t.Fatalf("sweep: %d, %v", n, err)
+	}
+	if h.host.offloadsOff || h.host.fq || h.c.State().Steering {
+		t.Fatalf("host settings kept after the last flow left: offloads off %v fq %v steering %v",
+			h.host.offloadsOff, h.host.fq, h.c.State().Steering)
 	}
 }
