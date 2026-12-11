@@ -362,14 +362,16 @@ func Dispatcher(c DispatcherConfig) (*ebpf.ProgramSpec, error) {
 			asm.StoreImm(asm.RFP, dsFlowV+12, 0, asm.Word),
 			asm.FnKtimeGetNs.Call(),
 			asm.StoreMem(asm.RFP, dsFlowV+FlowLastSeen, asm.R0, asm.DWord),
-			// The kernel receives the packets of one 4-tuple on one CPU at
-			// a time (RSS and RPS hash it; RFS moves a flow only once its
-			// old queue drained), so two SYNs of a tuple do not run this
-			// concurrently. Should they, only one claims the entry: a first
+			// Two copies of a SYN rarely run this at once (RSS and RPS
+			// receive a 4-tuple on one CPU; veth without RPS uses the
+			// sender's). When they do, only one claims the entry: a first
 			// assignment only inserts, and a replacement swaps generation
-			// and ISN only if they are still the ones it decided on. The
-			// loser follows the winner's entry. The replacement's flags and
-			// time are not part of the swap; they are written first.
+			// and ISN only if they are still the ones it decided on; the
+			// loser follows the winner's entry. A replacement's flags and
+			// time are not part of the swap and are written first, so a
+			// copy that reads the entry in between takes it as live and
+			// runs under the previous generation: that one packet, not the
+			// connection.
 			asm.JNE.Imm(asm.R7, 0, "replace"),
 			asm.LoadMapPtr(asm.R1, 0).WithReference(string(FlowMap)),
 			asm.Mov.Reg(asm.R2, asm.RFP),
@@ -570,7 +572,7 @@ func canarySample(l2 int32, in bool, dropped asm.Instructions) asm.Instructions 
 	return append(out, asm.Mov.Imm(asm.R0, 0).WithSymbol("sample_done"))
 }
 
-// atomicOr is `*(u32 *)(dst + off) |= src` (see fetchAdd for the encoding).
+// atomicAnd is `*(u32 *)(dst + off) &= src` (see fetchAdd for the encoding).
 func atomicAnd(dst, src asm.Register, off int16) asm.Instruction {
 	return asm.Instruction{
 		OpCode:   asm.OpCode(asm.StXClass).SetMode(asm.AtomicMode).SetSize(asm.Word),
