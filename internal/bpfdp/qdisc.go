@@ -72,7 +72,12 @@ func InstallFQ(iface string) error {
 	if err != nil {
 		return err
 	}
-	if root, ok := rootOf(qs); ok && root.handle != 0 && root.kind != "fq" {
+	root, ok := rootOf(qs)
+	if ok && honoursTstamp(root, qs) {
+		// Installed by someone else since the caller looked: it serves.
+		return nil
+	}
+	if ok && root.handle != 0 {
 		return fmt.Errorf("root qdisc %s %x: on %s was configured outside geneva-server; a strategy that sleeps needs fq", root.kind, root.handle>>16, iface)
 	}
 	ae := netlink.NewAttributeEncoder()

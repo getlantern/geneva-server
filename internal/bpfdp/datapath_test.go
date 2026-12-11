@@ -461,6 +461,29 @@ func TestDatapathFlowTableResize(t *testing.T) {
 	if pi, err := pinned.Info(); err != nil || pi.MaxEntries != 2048 {
 		t.Fatalf("pinned table: %+v, %v", pi, err)
 	}
+	if _, err := os.Stat(filepath.Join(r.bpffs, string(bpfc.FlowMap)+"_new")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("temporary pin left behind: %v", err)
+	}
+	if err := d.Close(false); err != nil {
+		t.Fatal(err)
+	}
+
+	// A replacement that cannot be created leaves the old table pinned.
+	newMap = func(*ebpf.MapSpec) (*ebpf.Map, error) { return nil, errors.New("cannot allocate memory") }
+	defer func() { newMap = ebpf.NewMap }()
+	var openErr error
+	r.in(r.server, func() { _, openErr = Open(Config{Iface: "v0", Port: 443, BPFFS: r.bpffs, FlowTableSize: 4096}) })
+	if openErr == nil {
+		t.Fatal("open succeeded without a flow table")
+	}
+	kept, err := ebpf.LoadPinnedMap(filepath.Join(r.bpffs, string(bpfc.FlowMap)), nil)
+	if err != nil {
+		t.Fatalf("old table unpinned by a failed resize: %v", err)
+	}
+	defer func() { _ = kept.Close() }()
+	if ki, err := kept.Info(); err != nil || ki.MaxEntries != 2048 {
+		t.Fatalf("pinned table after a failed resize: %+v, %v", ki, err)
+	}
 }
 
 func TestDatapathFlowsSurviveReopen(t *testing.T) {

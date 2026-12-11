@@ -183,26 +183,37 @@ func openFlows(cfg Config) (*ebpf.Map, error) {
 	return m, nil
 }
 
-// replaceFlows creates a flow table and pins it over the incompatible one.
-// The old table stays pinned until the new one exists, so a creation that
-// fails (memory for a larger table) loses nothing.
+// newMap creates a map; tests replace it to make creation fail.
+var newMap = ebpf.NewMap
+
+// replaceFlows creates a flow table and pins it over the incompatible one:
+// pinned under a temporary name, then renamed over it, so the old table
+// stays pinned until the new one is, whatever fails or kills the process
+// in between.
 func replaceFlows(cfg Config, spec *ebpf.MapSpec) (*ebpf.Map, error) {
 	fresh := spec.Copy()
 	fresh.Pinning = ebpf.PinNone
-	m, err := ebpf.NewMap(fresh)
+	m, err := newMap(fresh)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = m.Close() }()
 	path := filepath.Join(cfg.BPFFS, spec.Name)
-	if err := os.Remove(path); err != nil {
-		_ = m.Close()
-		return nil, err
+	tmp := path + "_new" // bpffs refuses names with a dot
+	_ = os.Remove(tmp)   // left by a process killed in between
+	if err := m.Pin(tmp); err != nil {
+		return nil, fmt.Errorf("pin replacement: %w", err)
 	}
-	if err := m.Pin(path); err != nil {
-		_ = m.Close()
-		return nil, err
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return nil, fmt.Errorf("replace pin: %w", err)
 	}
-	return m, nil
+	// Opened again from the pin, so the map knows its pinned path.
+	pinned, err := ebpf.LoadPinnedMap(path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("open replacement: %w", err)
+	}
+	return pinned, nil
 }
 
 // linkHeaderLen is the length of the link-layer header in front of IPv4 at
