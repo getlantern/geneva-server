@@ -57,8 +57,10 @@ RX checksum verification is left on, including on virtio NICs that report
 
 Both changes are persisted in the adapter state before they are made and undone
 once no generation that needs them has a connection left in the flow table, or
-when the sidecar stops. A sidecar that fails to start for an operational reason
-leaves them, as the state records them, for the next start. A sidecar with no strategy leaves the
+when the sidecar stops; `fq` stays 10 seconds longer, for the packets it still
+holds. A sidecar that cannot read its state or load a generation it names for
+an operational reason leaves them, as the state records them, for the next
+start. A sidecar with no strategy leaves the
 NIC alone.
 
 A generation that uses `sleep` sets each delayed packet's delivery time, which

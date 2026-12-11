@@ -34,7 +34,7 @@ Scope is **IPv4/TCP only** (no UDP, no IPv6), matching the library. It needs
                    triggers → matched trees → outputs
                    egress: earlier outputs as clones, the last in place
                    ingress: one output in place, or every output as a clone
-                            and the packet dropped
+                            and the packet dropped (passed if no clone left)
                    no output: drop
 ```
 
@@ -73,7 +73,8 @@ Scope is **IPv4/TCP only** (no UDP, no IPv6), matching the library. It needs
   dispatcher lets it pass, and the last replaces the packet in place. Inbound,
   a redirected clone waits in the CPU's backlog while the packet itself goes
   up the stack at once, so several inbound outputs are all clones and the
-  original is dropped. Inbound clones are redirected with
+  original is dropped; if no clone could be sent, the original passes and
+  counts as an error. Inbound clones are redirected with
   `BPF_F_INGRESS`.
 - **Sleep** sets the packet's delivery time (EDT). Only the `fq` qdisc honours
   it, so while a generation that sleeps is serving, the controller installs
@@ -167,7 +168,8 @@ its remaining entries, so a reused ID never inherits flows. A drained
 generation's idle connections still run its programs if they wake up, and so
 does a reset one until the sweep removes its entry, so NIC offloads and fq stay
 as that generation needs them while it has any entry; the drain or sweep that
-leaves none restores them.
+leaves none restores them, fq only after the longest delay (10 s), as removing
+it frees the packets it holds.
 
 Activation loads nothing: preparing a generation compiles and verifies its
 programs and installs them in the dispatchers' program arrays, and activation
@@ -189,9 +191,10 @@ metadata and revalidates it against the installed descriptor before restart
 activation. Corrupt or incompatible state, or a strategy the verifier now
 rejects, is durably quarantined; the sidecar stays inactive and reports
 unhealthy while the loopback lifecycle remains available, and the next
-successful activation clears it. A restart that fails for an operational reason
-(memory, permissions) exits with an error and changes nothing: the state file,
-the flow table and the host settings it records stay for the next start. Production
+successful activation clears it. A restart that cannot read the state or load a
+generation it names for an operational reason (memory, permissions) exits with
+an error and changes nothing: the state file, the flow table and the host
+settings it records stay for the next start. Production
 authoritative mode requires a nonempty `--adapter-state-file`.
 
 The lifecycle status exposes only the canonical artifact digest: bare lowercase
