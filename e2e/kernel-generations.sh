@@ -164,7 +164,16 @@ sleep 1.5
 [[ "$(dispatch untracked)" -gt "$untracked_before" ]]
 alive 39000
 
-echo 'kernel-gate: a new connection is pinned to generation 1, inbound tree included'
+echo 'kernel-gate: the inbound tree rewrites the client SYN'
+# A connection that carries no data: the only packet generation 1 matches
+# is its inbound SYN, so tampered grows by exactly one. The held connection
+# predates activation and is never processed.
+tampered_before=$("${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/healthz | jq '.engine.tampered')
+"${COMPOSE[@]}" exec -T tester bash -c 'exec 3<>/dev/tcp/server/8080; exec 3>&-'
+sleep 0.5
+[[ "$("${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/healthz | jq '.engine.tampered')" -eq $((tampered_before + 1)) ]]
+
+echo 'kernel-gate: a new connection is pinned to generation 1'
 tampered_before=$("${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/healthz | jq '.engine.tampered')
 hold 39002 50
 grows "$identity_one"
