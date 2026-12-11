@@ -1329,3 +1329,69 @@ func TestFQHoldRestartsForANewSleeper(t *testing.T) {
 		t.Fatal("fq kept after the second hold")
 	}
 }
+
+func TestOffloadOwnershipNamesInterface(t *testing.T) {
+	h := newHarness(t)
+	one := lifecycleArtifact(t, "one", genOneDNA)
+	h.prepare(one)
+	h.activate(one)
+	if !h.host.offloadsOff {
+		t.Fatal("offloads not disabled")
+	}
+	before, err := os.ReadFile(h.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.cfg.Iface = "eth1"
+	h.dp = newFakeDatapath()
+	h.cfg.Datapath = h.dp
+	h.c = New(h.cfg, nil)
+	if err := h.c.Start(context.Background()); err == nil {
+		t.Fatal("start accepted eth0's offload ownership on eth1")
+	}
+	if err := h.c.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(h.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) || !h.host.offloadsOff {
+		t.Fatalf("mismatched start changed something: state equal %v offloads off %v", string(after) == string(before), h.host.offloadsOff)
+	}
+}
+
+// TestMalformedOwnershipIsQuarantined pins that ownership no interface
+// could match is invalid state, not a configuration to retry.
+func TestMalformedOwnershipIsQuarantined(t *testing.T) {
+	for name, mutate := range map[string]func(*persistedState){
+		"offloads without interface": func(s *persistedState) { s.Offloads = &netdev.Original{} },
+		"owners disagree": func(s *persistedState) {
+			s.Offloads = &netdev.Original{Interface: "eth0"}
+			s.FQ = "eth1"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			var s persistedState
+			b, err := os.ReadFile(h.state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(b, &s); err != nil {
+				t.Fatal(err)
+			}
+			mutate(&s)
+			if b, err = json.Marshal(s); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(h.state, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			h.restart()
+			if !h.c.State().Unsafe {
+				t.Fatalf("malformed ownership not quarantined: %+v", h.c.State())
+			}
+		})
+	}
+}

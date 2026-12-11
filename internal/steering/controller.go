@@ -1182,16 +1182,17 @@ func (c *Controller) loadLocked() (retErr error) {
 	if s.Version != persistedStateVersion {
 		return fmt.Errorf("unsupported adapter state version %d", s.Version)
 	}
+	owner, err := hostOwner(s)
+	if err != nil {
+		return err
+	}
 	// A configured interface other than the recorded owner's is a
 	// configuration error, not invalid state: nothing may change.
-	if s.Offloads != nil && s.Offloads.Interface != c.cfg.Iface {
-		return &operationalError{err: fmt.Errorf("persisted offload owner names %q, configured interface is %q", s.Offloads.Interface, c.cfg.Iface)}
+	if owner != "" && owner != c.cfg.Iface {
+		return &operationalError{err: fmt.Errorf("persisted host settings belong to interface %q, configured interface is %q", owner, c.cfg.Iface)}
 	}
 	// Host ownership is kept even when the generations cannot be loaded, so
 	// startup restores what a previous process changed.
-	if s.FQ != "" && s.FQ != c.cfg.Iface {
-		return &operationalError{err: fmt.Errorf("persisted qdisc owner names %q, configured interface is %q", s.FQ, c.cfg.Iface)}
-	}
 	c.offloads, c.fq = s.Offloads, s.FQ != ""
 	if len(s.Generations) > c.cfg.MaxGenerations {
 		return fmt.Errorf("adapter state has %d generations, exceeding configured maximum %d", len(s.Generations), c.cfg.MaxGenerations)
@@ -1272,6 +1273,25 @@ func (c *Controller) loadLocked() (retErr error) {
 	}
 	c.activeNew, c.previous, c.unsafe, c.failure = s.ActiveNew, s.Previous, s.Unsafe, s.Failure
 	return nil
+}
+
+// hostOwner is the interface the host settings in s belong to, or "" for
+// none. Records that name no interface, or two, are invalid state.
+func hostOwner(s persistedState) (string, error) {
+	owner := ""
+	if s.Offloads != nil {
+		if s.Offloads.Interface == "" {
+			return "", errors.New("persisted offload owner names no interface")
+		}
+		owner = s.Offloads.Interface
+	}
+	if s.FQ != "" {
+		if owner != "" && owner != s.FQ {
+			return "", fmt.Errorf("persisted offload and qdisc owners name %q and %q", owner, s.FQ)
+		}
+		owner = s.FQ
+	}
+	return owner, nil
 }
 
 // operationalError is a failure to read durable state, to load a
