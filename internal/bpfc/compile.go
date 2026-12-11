@@ -99,9 +99,6 @@ type compiler struct {
 	sends    int
 	gas      int
 	delay    bool
-	// maxDelay is what every sleep in the forest adds up to: the delay is
-	// one per-packet total that all matched trees and branches add to.
-	maxDelay time.Duration
 }
 
 // Entry function locals.
@@ -111,8 +108,8 @@ const (
 	lJ
 	lOld
 	lP
-	lPre0       // first of the per-tree scratch locals
-	entryLocals = lPre0 + 8
+	lPre
+	entryLocals
 )
 
 func (c *compiler) stat(i int, v Expr) Stmt {
@@ -124,7 +121,7 @@ func (c *compiler) entry(f strategy.Forest) (*Func, error) {
 	needFull := false
 	var trigs []trig
 	for i, at := range f {
-		tr, err := c.trigger(at.Trigger, i)
+		tr, err := c.trigger(at.Trigger)
 		if err != nil {
 			return nil, fmt.Errorf("action tree %d: %w", i, err)
 		}
@@ -152,10 +149,10 @@ func (c *compiler) entry(f strategy.Forest) (*Func, error) {
 		r.mput(mMatched, Const(0)),
 	}
 	for i, tr := range trigs {
-		body = append(body, tr.pre...)
 		if tr.never {
 			continue
 		}
+		body = append(body, tr.pre...)
 		hit := []Stmt{r.mput(mMatched, Or(r.mget(mMatched), Const(1<<uint(i))))}
 		if tr.hasGas {
 			c.gas++
@@ -187,16 +184,15 @@ func (c *compiler) entry(f strategy.Forest) (*Func, error) {
 	body = append(body,
 		r.mput(mDirty, Const(0)),
 		r.mput(mNOut, Const(0)),
-		r.mput(mDelay, Const(0)),
 		r.mput(mOrigPrep, Const(0)),
 	)
 	for i, at := range f {
 		var tree []Stmt
 		var err error
 		if at.RootAction == nil {
-			tree = c.send(slotOrig)
+			tree = c.send(slotOrig, 0)
 		} else {
-			tree, err = c.eval(at.RootAction, slotOrig)
+			tree, err = c.eval(at.RootAction, slotOrig, 0)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("action tree %d: %w", i, err)
@@ -328,7 +324,7 @@ func (c *compiler) emitFunc() *Func {
 			// The clone leaves through dev_queue_xmit, which clears its
 			// timestamp; the dispatcher reapplies this delay when the clone
 			// re-enters the hook.
-			r.mput(mCloneDelay, r.mget(mDelay)),
+			r.mput(mCloneDelay, LoadN(r.mmAt(Add(Const(mOutDelay), Shl(j, Const(3)))), 8)),
 			Raw(func(g *FuncGen) {
 				g.Emit(asm.Mov.Imm(asm.R1, CloneTag))
 				g.Emit(asm.StoreMem(RegCtx, skbTCIndex, asm.R1, asm.Word))
@@ -347,7 +343,7 @@ func (c *compiler) emitFunc() *Func {
 	}
 	if c.delay {
 		body = append(body,
-			Set(d, r.mget(mDelay)),
+			Set(d, LoadN(r.mmAt(Add(Const(mOutDelay), Shl(j, Const(3)))), 8)),
 			If(Ne(d, Const(0)),
 				HelperTo(ts, asm.FnKtimeGetNs),
 				Helper(asm.FnSkbSetTstamp, ArgCtx(), ArgVal(Add(ts, d)), ArgVal(Const(bpfClockMono))),
@@ -357,11 +353,12 @@ func (c *compiler) emitFunc() *Func {
 	return &Func{Name: fnEmit, Params: 1, Locals: int(nLocals), Body: body}
 }
 
-func (c *compiler) send(slot int32) []Stmt {
+func (c *compiler) send(slot int32, delay time.Duration) []Stmt {
 	c.sends++
 	n := c.rt.mget(mNOut)
 	return []Stmt{
 		Store8(c.rt.mmAt(Add(Const(mOut), n)), Const(uint64(slot))),
+		StoreN(c.rt.mmAt(Add(Const(mOutDelay), Shl(n, Const(3)))), 8, Const(uint64(delay/time.Nanosecond))),
 		c.rt.mput(mNOut, Add(n, Const(1))),
 	}
 }
@@ -379,12 +376,13 @@ func call(fn string, args ...Expr) []Stmt {
 	return []Stmt{CallTo(lRes, fn, args...), If(Ge(lRes, Const(ErrRuntime)), Fail())}
 }
 
-// eval compiles an action applied to the packet in slot work. Slot 0 is the
-// shared original: an action that changes it first copies it.
-func (c *compiler) eval(a actions.Action, work int32) ([]Stmt, error) {
+// eval compiles an action applied to the packet in slot work with
+// accumulated EDT delay. Slot 0 is the shared original: an action that
+// changes it first copies it.
+func (c *compiler) eval(a actions.Action, work int32, delay time.Duration) ([]Stmt, error) {
 	switch a := a.(type) {
 	case nil, *actions.SendAction:
-		return c.send(work), nil
+		return c.send(work, delay), nil
 	case *actions.DropAction:
 		return nil, nil
 	case *actions.SleepAction:
@@ -392,14 +390,11 @@ func (c *compiler) eval(a actions.Action, work int32) ([]Stmt, error) {
 			return nil, fmt.Errorf("%w: sleep cannot delay inbound packets at TC ingress", ErrUnsupported)
 		}
 		c.delay = true
-		if a.Duration < 0 || a.Duration > MaxDelay-c.maxDelay {
+		if a.Duration < 0 || a.Duration > MaxDelay-delay {
 			return nil, fmt.Errorf("%w: the strategy's sleeps can delay a packet more than %v (fq's default horizon)",
 				ErrUnsupported, MaxDelay)
 		}
-		c.maxDelay += a.Duration
-		out := []Stmt{c.rt.mput(mDelay, Add(c.rt.mget(mDelay), Const(uint64(a.Duration/time.Nanosecond))))}
-		child, err := c.eval(a.Action, work)
-		return append(out, child...), err
+		return c.eval(a.Action, work, delay+a.Duration)
 	case *actions.DuplicateAction:
 		var out []Stmt
 		right := work
@@ -411,11 +406,11 @@ func (c *compiler) eval(a actions.Action, work int32) ([]Stmt, error) {
 			right = s
 			out = append(out, call(fnCopy, Const(uint64(right)), Const(uint64(work)))...)
 		}
-		l, err := c.eval(a.Left, work)
+		l, err := c.eval(a.Left, work, delay)
 		if err != nil {
 			return nil, err
 		}
-		rs, err := c.eval(a.Right, right)
+		rs, err := c.eval(a.Right, right, delay)
 		if err != nil {
 			return nil, err
 		}
@@ -446,25 +441,25 @@ func (c *compiler) eval(a actions.Action, work int32) ([]Stmt, error) {
 		if !a.InOrder {
 			first, second = d2, d1
 		}
-		l, err := c.eval(a.FirstFragmentAction, first)
+		l, err := c.eval(a.FirstFragmentAction, first, delay)
 		if err != nil {
 			return nil, err
 		}
-		rs, err := c.eval(a.SecondFragmentAction, second)
+		rs, err := c.eval(a.SecondFragmentAction, second, delay)
 		if err != nil {
 			return nil, err
 		}
 		return append(append(out, l...), rs...), nil
 	case *actions.TCPTamperAction:
-		return c.tamper(&a.TamperAction, work, true)
+		return c.tamper(&a.TamperAction, work, delay, true)
 	case *actions.IPv4TamperAction:
-		return c.tamper(&a.TamperAction, work, false)
+		return c.tamper(&a.TamperAction, work, delay, false)
 	default:
 		return nil, fmt.Errorf("%w: action %T", ErrUnsupported, a)
 	}
 }
 
-func (c *compiler) tamper(ta *actions.TamperAction, work int32, tcp bool) ([]Stmt, error) {
+func (c *compiler) tamper(ta *actions.TamperAction, work int32, delay time.Duration, tcp bool) ([]Stmt, error) {
 	var out []Stmt
 	if work == slotOrig {
 		s, err := c.alloc()
@@ -485,7 +480,7 @@ func (c *compiler) tamper(ta *actions.TamperAction, work int32, tcp bool) ([]Stm
 		return nil, err
 	}
 	out = append(out, op...)
-	child, err := c.eval(ta.Action, work)
+	child, err := c.eval(ta.Action, work, delay)
 	return append(out, child...), err
 }
 
@@ -618,7 +613,10 @@ func (c *compiler) tamperTCP(ta *actions.TamperAction, s int32) ([]Stmt, error) 
 			return nil, fmt.Errorf("%w: add mode on TCP load", ErrUnsupported)
 		}
 		flags |= tfLoad
-		plen, stage := c.loadValue(ta)
+		plen, stage, err := c.loadValue(ta)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, stage...)
 		return append(out, call(fnTCPFinish, slot, Const(flags), plen)...), nil
 	default:
@@ -674,16 +672,19 @@ func optionReplaceBytes(v string, n int) []byte {
 }
 
 // loadValue stages a load tamper's payload in slot V and returns its length.
-func (c *compiler) loadValue(ta *actions.TamperAction) (Expr, []Stmt) {
+func (c *compiler) loadValue(ta *actions.TamperAction) (Expr, []Stmt, error) {
 	if ta.Mode == actions.TamperCorrupt {
 		return lP, []Stmt{
 			HelperTo(lP, asm.FnGetPrandomU32),
 			Set(lP, Mod(And(lP, Const(math.MaxUint32)), Const(1480))),
 			Call(fnRand, lP),
-		}
+		}, nil
 	}
 	b := []byte(ta.NewValue)
-	return Const(uint64(len(b))), c.stageBytes(b)
+	if len(b) > int(c.t.Layout.SlotSize) {
+		return nil, nil, fmt.Errorf("%w: load tamper value (%d bytes) exceeds slot size (%d)", ErrUnsupported, len(b), c.t.Layout.SlotSize)
+	}
+	return Const(uint64(len(b))), c.stageBytes(b), nil
 }
 
 func tcpFlagBits(s string) uint64 {
@@ -722,7 +723,7 @@ func (c *compiler) tamperIP(ta *actions.TamperAction, s int32) ([]Stmt, error) {
 	parsed := uint64(0)
 	numeric := field != "srcip" && field != "dstip" && field != "load"
 	if numeric && ta.Mode != actions.TamperCorrupt {
-		v, err := strconv.ParseUint(ta.NewValue, 10, 32)
+		v, err := parseUint32(ta.NewValue)
 		if err != nil {
 			return nil, fmt.Errorf("tamper %s: %w", ta.Field, err)
 		}
@@ -785,7 +786,10 @@ func (c *compiler) tamperIP(ta *actions.TamperAction, s int32) ([]Stmt, error) {
 		flags |= ifAddr
 	case "load":
 		flags |= ifLoad
-		plen, stage := c.loadValue(ta)
+		plen, stage, err := c.loadValue(ta)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, stage...)
 		return append(out, call(fnIPFinish, slot, Const(flags), plen)...), nil
 	default:
@@ -805,7 +809,7 @@ type trig struct {
 	gas    int
 }
 
-func (c *compiler) trigger(t triggers.Trigger, idx int) (trig, error) {
+func (c *compiler) trigger(t triggers.Trigger) (trig, error) {
 	proto, field, value, err := triggerParts(t)
 	if err != nil {
 		return trig{}, err
@@ -880,9 +884,8 @@ func (c *compiler) trigger(t triggers.Trigger, idx int) (trig, error) {
 		if !ok {
 			return tr, fmt.Errorf("%w: TCP trigger field %q", ErrUnsupported, field)
 		}
-		p := lPre0 + Local(idx%8)
-		tr.pre = []Stmt{CallTo(p, fnOptFind, o, Const(uint64(kind)))}
-		found := Ne(p, Const(optNotFound))
+		tr.pre = []Stmt{CallTo(lPre, fnOptFind, o, Const(uint64(kind)))}
+		found := Ne(lPre, Const(optNotFound))
 		if value == "" {
 			tr.cond = found
 			return tr, nil
@@ -891,8 +894,8 @@ func (c *compiler) trigger(t triggers.Trigger, idx int) (trig, error) {
 			tr.never = true
 			return tr, nil
 		}
-		dlen := Sub(Load8(r.pk(o, Add(p, Const(1)))), Const(2))
-		tr.cond = AndC(found, c.bytesEqual(o, Add(p, Const(2)), dlen, []byte(value)))
+		dlen := Sub(Load8(r.pk(o, Add(lPre, Const(1)))), Const(2))
+		tr.cond = AndC(found, c.bytesEqual(o, Add(lPre, Const(2)), dlen, []byte(value)))
 		return tr, nil
 	case "IP":
 		num := func(e Expr) (trig, error) {
@@ -1024,11 +1027,17 @@ func ipTriggerFlags(s string) uint64 {
 // canonical string form, "[proto:field:value]" or "[proto:field:value:gas]".
 func triggerParts(t triggers.Trigger) (proto, field, value string, err error) {
 	s := strings.TrimSuffix(strings.TrimPrefix(t.String(), "["), "]")
-	parts := strings.Split(s, ":")
-	if len(parts) != 3 && len(parts) != 4 {
+	parts := strings.SplitN(s, ":", 3)
+	if len(parts) != 3 {
 		return "", "", "", fmt.Errorf("unexpected trigger form %q", t.String())
 	}
-	return strings.ToUpper(parts[0]), parts[1], parts[2], nil
+	val := parts[2]
+	if _, hasGas := gasOf(t); hasGas {
+		if i := strings.LastIndex(val, ":"); i >= 0 {
+			val = val[:i]
+		}
+	}
+	return strings.ToUpper(parts[0]), parts[1], val, nil
 }
 
 func gasOf(t triggers.Trigger) (int, bool) {

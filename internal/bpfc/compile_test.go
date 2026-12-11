@@ -67,8 +67,9 @@ func TestCompileRejectsDelayBeyondHorizon(t *testing.T) {
 	for dna, ok := range map[string]bool{
 		`[TCP:flags:SA]-sleep{10}-| \/`:                         true,
 		`[TCP:flags:SA]-sleep{10.5}-| \/`:                       false,
-		`[TCP:flags:SA]-duplicate(sleep{6},sleep{6})-| \/`:      false,
-		`[TCP:flags:SA]-sleep{6}-| [TCP:flags:S]-sleep{6}-| \/`: false,
+		`[TCP:flags:SA]-sleep{6}(sleep{6},)-| \/`:               false,
+		`[TCP:flags:SA]-duplicate(sleep{6},sleep{6})-| \/`:      true,
+		`[TCP:flags:SA]-sleep{6}-| [TCP:flags:S]-sleep{6}-| \/`: true,
 	} {
 		st, err := strategy.ParseStrategy(dna)
 		if err != nil {
@@ -81,6 +82,17 @@ func TestCompileRejectsDelayBeyondHorizon(t *testing.T) {
 		if !ok && !errors.Is(err, ErrUnsupported) {
 			t.Errorf("%s: got %v, want ErrUnsupported", dna, err)
 		}
+	}
+}
+
+func TestCompileRejectsOversizedLoadTamper(t *testing.T) {
+	big := strings.Repeat("a", 5000)
+	st, err := strategy.ParseStrategy(`[TCP:flags:PA]-tamper{TCP:load:replace:` + big + `}-| \/`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Compile(st.Outbound, testTarget(false)); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("got %v, want ErrUnsupported", err)
 	}
 }
 

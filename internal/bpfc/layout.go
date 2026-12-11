@@ -30,7 +30,7 @@ func (l Layout) slotV() int32  { return l.Outputs + 4 } // constant and random v
 func (l Layout) Slots() int32 { return l.Outputs + 5 }
 
 const (
-	metaSize     = 512
+	metaSize     = 1024
 	slotMetaSize = 128
 )
 
@@ -81,9 +81,7 @@ const (
 	mCsumOff    = 16  // checksum offset from mCsumStart
 	mDirty      = 24  // the skb no longer holds the original packet
 	mNOut       = 32  // number of outputs
-	mDelay      = 40  // total EDT delay in ns
-	mCloneDelay = 48  // delay the clone guard applies to a redirected clone
-	mBusy       = 56  // a strategy program is running on this CPU
+	mCloneDelay = 40  // delay the clone guard applies to a redirected clone
 	mPseudo     = 64  // 16-byte TCP pseudo header buffer
 	mPad        = 80  // 8-byte checksum remainder buffer
 	mHL         = 88  // staged TCP header length
@@ -97,7 +95,7 @@ const (
 	mBadOpt     = 208 // offset in slot H of an option entry that failed to parse
 	mOrigPrep   = 216 // slot 0 is prepared for output
 	mSent       = 224 // a clone of this packet was sent
-	mSample     = 256 // canary sample staging (up to 256 bytes)
+	mOutDelay   = 256 // per-output EDT delay in ns, u64 each (64 * 8 = 512 bytes)
 )
 
 // Per-slot variables (8 bytes each) in SlotMeta.
@@ -125,9 +123,8 @@ const (
 	decTCPPay    = 1 << 6 // the TCP header and payload were assigned
 )
 
-// Outcomes of gopacket's TCP decode. Except tsOK, the TCP layer is still
-// added with what was parsed before the error, and the library goes on to
-// serialize that partial struct.
+// Outcomes of gopacket's TCP decode. Chained tampers after an intentionally
+// malformed dataofs or unaligned option still serialize the partial struct.
 const (
 	tsOK     = 0
 	tsShort  = 1 // fewer than 20 bytes: every field is zero
