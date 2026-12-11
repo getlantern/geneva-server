@@ -527,7 +527,9 @@ func TestDatapathBulkFullSegments(t *testing.T) {
 	}
 	d := r.open(Config{})
 	r.serve()
-	load(t, d, 1, `[TCP:flags:A]-tamper{IP:ttl:replace:63}-| \/`)
+	// Every outbound packet is tampered: a flags trigger would miss the
+	// segments that happen to carry PSH.
+	load(t, d, 1, `[IP:version:4]-tamper{IP:ttl:replace:63}-| \/`)
 	if err := d.SetActive(1); err != nil {
 		t.Fatal(err)
 	}
