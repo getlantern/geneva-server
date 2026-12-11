@@ -140,8 +140,9 @@ recovers it; Prepare and Verify do not clear unsafe health, only a successful
 activation does. A restart that cannot read the state or load a generation it
 names for an operational reason (memory, permissions) exits nonzero without
 changing the state file, the flow table or the host settings, so the next start
-resumes them; only a changed `--flow-table-size` replaces the pinned flow table,
-before the state is read.
+resumes them; only a pinned flow table that does not match the one the start
+would create (another `--flow-table-size`, or another entry layout) is
+replaced, before the state is read.
 
 State replacement requires temporary-file sync, atomic rename, and containing-
 directory sync. A failure there is fatal: the process refuses further

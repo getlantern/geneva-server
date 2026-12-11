@@ -72,7 +72,8 @@ fails, that cannot read its state or a generation the state names for an
 operational reason, or that is configured with another `--iface` than the one
 the state records the offloads for, refuses to start and leaves the offloads
 and `fq` for the next start. One that fails later, applying the offloads or
-`fq` its generations need, restores both as it stops. An
+`fq` its generations need, tries to restore the offloads as it stops, logging
+any failure, and leaves `fq` for the next start to remove. An
 `fq` left on an interface the sidecar is no longer configured with stays there;
 remove it with `tc qdisc del dev <iface> root handle 6e76:`. A sidecar with no
 strategy changes nothing on the NIC, apart from undoing what a previous sidecar
