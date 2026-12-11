@@ -195,12 +195,11 @@ metadata and revalidates it against the installed descriptor before restart
 activation. Corrupt or incompatible state, or a strategy the verifier now
 rejects, is durably quarantined; the sidecar stays inactive and reports
 unhealthy while the loopback lifecycle remains available, and the next
-successful activation clears it. A restart that cannot read the root qdisc or
-the state, or load a generation the state names, for an operational reason
-(memory, permissions), or whose
-`--iface` is not the one the recorded offloads belong to, exits with an error
-and leaves the state file, the flow table, the offloads and fq for the next
-start; only a changed `--flow-table-size` has replaced
+successful activation clears it. A restart whose first read of the root qdisc
+fails, that cannot read the state or load a generation the state names for an
+operational reason (memory, permissions), or whose `--iface` is not the one the
+recorded offloads belong to, exits with an error and leaves the state file, the
+flow table, the offloads and fq for the next start; only a changed `--flow-table-size` has replaced
 the flow table by then (see above). Production
 authoritative mode requires a nonempty `--adapter-state-file`.
 
