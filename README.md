@@ -39,8 +39,13 @@ Scope is **IPv4/TCP only** (no UDP, no IPv6), matching the library. It needs
   direction into BPF bytecode in Go (cilium/ebpf `asm`; no clang). Triggers,
   tampers (including options and `load`), `duplicate`, TCP segmentation and IP
   fragmentation, `drop`, `send` and outbound `sleep` reproduce the library's
-  `strategy.Apply` byte for byte; `make test-bpf` checks that differentially
-  against the library for every strategy in `geneva.Strategies`. Strategies
+  `strategy.Apply` byte for byte, with two exceptions: random (`corrupt`)
+  values differ by nature, and an options tamper that grows the TCP header
+  keeps the payload intact where the library overwrites its first bytes
+  with the end of the header (it re-serializes the header into a buffer
+  shared with the payload). `make test-bpf` checks this differentially
+  against the library for every strategy in `geneva.Strategies`, comparing
+  corrupt outputs structurally and accepting only that aliasing difference. Strategies
   the datapath cannot run (inbound `sleep`, more than 16 packet buffers or 64
   outputs per packet, sleeps adding up to more than fq's 10-second horizon)
   are rejected at validate and prepare time.
@@ -51,14 +56,20 @@ Scope is **IPv4/TCP only** (no UDP, no IPv6), matching the library. It needs
   connection never switches strategy halfway through. A SYN retransmission with
   the same ISN keeps its generation, and so does a SYN with another ISN while
   the connection is open and has been heard from in the last two minutes: a
-  live connection cannot be moved by a spoofed SYN. A connection opened while
+  live connection cannot be moved by a spoofed SYN. Only a SYN the kernel
+  delivers to this host (checked with `bpf_fib_lookup`) is assigned, so on a
+  host that also forwards traffic for the port, forwarded connections are
+  never processed. A connection opened while
   no generation is active is recorded as pass-through. Connections that
   predate the flow table have no entry and are never processed, even when a
   new strategy widens its scope. A packet after an RST clears the RST mark, so
   a spoofed RST does not end a connection's drain.
 - **Several outputs.** Outputs leave in the library's order: every output but
   the last is a `bpf_clone_redirect` back through the same hook, tagged so the
-  dispatcher lets it pass, and the last replaces the packet in place. Inbound clones are redirected with
+  dispatcher lets it pass, and the last replaces the packet in place. Inbound,
+  a redirected clone waits in the CPU's backlog while the packet itself goes
+  up the stack at once, so several inbound outputs are all clones and the
+  original is dropped. Inbound clones are redirected with
   `BPF_F_INGRESS`.
 - **Sleep** sets the packet's delivery time (EDT). Only the `fq` qdisc honours
   it, so while a generation that sleeps is serving, the controller installs
@@ -72,8 +83,8 @@ Scope is **IPv4/TCP only** (no UDP, no IPv6), matching the library. It needs
   told otherwise from BPF, so an output that ends before that offset (an
   outbound IP fragment carrying less than the first 18 bytes of the TCP
   header) cannot be sent: the packet passes untouched and counts as an error.
-- **Fail-open.** A packet the program cannot handle (an oversized skb, a
-  verifier-bounded loop running out) passes untouched and is counted as an
+- **Fail-open.** A packet the program cannot handle (an oversized skb, a GSO
+  aggregate of several segments, a verifier-bounded loop running out) passes untouched and is counted as an
   error. When the process exits for any reason, its tcx links close with it
   and traffic passes unprocessed; the flow table stays pinned under
   `--bpffs-dir`, so after a restart open connections continue on their
@@ -229,7 +240,9 @@ adaptive exploration posture budgets against. Injected resets show up as `rst`.
 Every inbound packet on the port increments exactly one bucket — fragments and
 truncated headers included — so the counts sum to everything observed and a
 ratio between two of them means what it appears to mean. A packet whose ports
-cannot be read is not known to be on the port and is not counted. `fragment` is worth watching in its
+cannot be read is not known to be on the port and is not counted. The
+classifier does not check the destination address: on a host that forwards
+traffic for the same port, that traffic is counted too. `fragment` is worth watching in its
 own right: inbound fragmentation is a censor evasion and a middlebox behaviour,
 not something a normal proxy flow produces. A non-initial fragment carries no
 port, so `fragment` counts every inbound TCP fragment on the interface. A
