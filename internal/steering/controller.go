@@ -201,9 +201,6 @@ type Controller struct {
 	// delays them, could still receive them.
 	hostSteering bool
 	hostDelays   bool
-	// startHonours is whether the root honoured delivery times when Start
-	// read it, for Start's own reconciliation; nil otherwise.
-	startHonours *bool
 	// fqUnneededSince is when reconciliation first found fq owned and no
 	// generation that delays; zero while one does.
 	fqUnneededSince time.Time
@@ -277,27 +274,27 @@ func New(cfg Config, log Logger) *Controller {
 // Start reloads every generation from durable state, restores the active
 // generation, and attaches the datapath. State that is invalid, or names a
 // strategy the datapath rejects, is quarantined: the adapter starts with no
-// generations, reachable but unhealthy until an activation succeeds. An
-// operational failure to read the root qdisc or the state, or to load a
-// generation the state names (memory, permissions), or a configured
-// interface other than the one its recorded offloads belong to, changes
-// nothing: the state file, the pinned flows, the offloads and the fq root
-// stay as they are for a later start, and Close leaves them too.
+// generations, reachable but unhealthy until an activation succeeds. A
+// failure of Start's first read of the root qdisc, an operational failure
+// to read the state or load a generation it names (memory, permissions),
+// or a configured interface other than the one its recorded offloads
+// belong to, changes nothing: the state file, the pinned flows, the
+// offloads and the fq root stay as they are for a later start, and Close
+// leaves them too. A failure to apply the host settings later in Start is
+// not one of these: Close restores them.
 func (c *Controller) Start(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// An fq a previous process installed is this one's to remove once
 	// nothing sleeps. A failure to read it is operational: nothing has
-	// changed yet, and Close changes nothing either. Start's
-	// reconciliation uses this read rather than failing on another.
+	// changed yet, and Close changes nothing either.
 	if c.cfg.Iface != "" {
-		honours, mine, err := c.cfg.FQState(c.cfg.Iface)
+		_, mine, err := c.cfg.FQState(c.cfg.Iface)
 		if err != nil {
 			c.closed = true
 			return fmt.Errorf("read qdisc of %s: %w", c.cfg.Iface, err)
 		}
-		c.fq, c.startHonours = mine, &honours
-		defer func() { c.startHonours = nil }()
+		c.fq = mine
 	}
 	if err := c.loadLocked(); err != nil {
 		var oe *operationalError
@@ -984,36 +981,30 @@ func (c *Controller) applyHostLocked(ctx context.Context, gens []*generationStat
 // ensureFQLocked installs fq unless the root qdisc already honours
 // delivery times.
 func (c *Controller) ensureFQLocked() error {
-	var honours bool
-	if c.startHonours != nil {
-		honours = *c.startHonours
-	} else {
-		var mine bool
-		var err error
-		honours, mine, err = c.cfg.FQState(c.cfg.Iface)
-		if err != nil {
-			return fmt.Errorf("read qdisc of %s: %w", c.cfg.Iface, err)
-		}
-		c.fq = mine
+	honours, mine, err := c.cfg.FQState(c.cfg.Iface)
+	if err != nil {
+		return fmt.Errorf("read qdisc of %s: %w", c.cfg.Iface, err)
 	}
+	c.fq = mine
 	if honours {
 		return nil
 	}
 	installed, err := c.cfg.InstallFQ(c.cfg.Iface)
 	if err != nil {
 		// The kernel applies a request before acknowledging it, and the
-		// acknowledgment can be lost (ENOBUFS): look. An fq of ours there
-		// serves; when the root cannot be read, take it for ours, as
-		// RestoreFQ removes only ours.
-		_, mine, perr := c.cfg.FQState(c.cfg.Iface)
-		if perr == nil && !mine {
-			return err
-		}
-		c.fq = true
+		// acknowledgment can be lost (ENOBUFS): look again. A root that
+		// cannot be read is taken for ours, as RestoreFQ removes only
+		// ours.
+		honours, mine, perr := c.cfg.FQState(c.cfg.Iface)
 		if perr != nil {
+			c.fq = true
 			return errors.Join(err, fmt.Errorf("read qdisc of %s: %w", c.cfg.Iface, perr))
 		}
-		installed = true
+		c.fq = mine
+		if !honours {
+			return err
+		}
+		installed = mine
 	}
 	if installed {
 		c.fq = true

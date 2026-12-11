@@ -201,7 +201,8 @@ type fakeHost struct {
 	stateErr    error
 	// failReadback fails FQState while our fq is installed.
 	failReadback bool
-	stateReads   int
+	// createRaced: someone else's fq appears and InstallFQ's create fails.
+	createRaced bool
 }
 
 func (h *fakeHost) configure(cfg *Config) {
@@ -225,7 +226,6 @@ func (h *fakeHost) configure(cfg *Config) {
 		return nil
 	}
 	cfg.FQState = func(string) (bool, bool, error) {
-		h.stateReads++
 		if h.stateErr != nil {
 			return false, false, h.stateErr
 		}
@@ -235,6 +235,10 @@ func (h *fakeHost) configure(cfg *Config) {
 		return h.honours || h.fq, h.fq, nil
 	}
 	cfg.InstallFQ = func(string) (bool, error) {
+		if h.createRaced {
+			h.honours = true
+			return false, errors.New("install fq: file exists")
+		}
 		if h.ackLost {
 			h.fq = true
 			return false, errors.New("receive acknowledgment: no buffer space available")
@@ -1295,6 +1299,17 @@ func TestLostFQAcknowledgmentKeepsOwnership(t *testing.T) {
 		t.Fatal("fq kept after the sleeping generation went")
 	}
 
+	// Someone else's fq appeared between InstallFQ's look and its
+	// create, which then failed: it serves, and is not ours.
+	r := newHarness(t)
+	r.host.createRaced = true
+	rs := lifecycleArtifact(t, "sleepy", sleepDNA)
+	r.prepare(rs)
+	r.activate(rs)
+	if !r.host.honours || r.c.State().FQInstalled {
+		t.Fatalf("raced fq: honours %v state %+v", r.host.honours, r.c.State())
+	}
+
 	u := newHarness(t)
 	u.host.ackLost, u.host.failReadback = true, true
 	us := lifecycleArtifact(t, "sleepy", sleepDNA)
@@ -1309,22 +1324,6 @@ func TestLostFQAcknowledgmentKeepsOwnership(t *testing.T) {
 	u.settle()
 	if u.host.fq {
 		t.Fatal("unconfirmed fq kept after the activation that needed it failed")
-	}
-}
-
-// TestStartReadsTheRootOnce pins that Start's reconciliation uses Start's
-// read of the root qdisc, so no later read can fail after the start has
-// changed something.
-func TestStartReadsTheRootOnce(t *testing.T) {
-	h := newHarness(t)
-	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
-	h.prepare(sleepy)
-	h.activate(sleepy)
-	h.host.fq = false // a reboot
-	h.host.stateReads = 0
-	h.restart()
-	if h.host.stateReads != 1 || !h.host.fq {
-		t.Fatalf("start read the root %d times; fq %v", h.host.stateReads, h.host.fq)
 	}
 }
 
