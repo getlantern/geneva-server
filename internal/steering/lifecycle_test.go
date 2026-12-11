@@ -197,6 +197,8 @@ type fakeHost struct {
 	fq          bool // the root is the fq InstallFQ installs
 	honours     bool // the root is someone else's fq
 	raced       bool // someone else's fq appears as InstallFQ runs
+	ackLost     bool // InstallFQ installs fq but reports an error
+	stateErr    error
 }
 
 func (h *fakeHost) configure(cfg *Config) {
@@ -219,8 +221,17 @@ func (h *fakeHost) configure(cfg *Config) {
 		h.offloadsOff = false
 		return nil
 	}
-	cfg.FQState = func(string) (bool, bool, error) { return h.honours || h.fq, h.fq, nil }
+	cfg.FQState = func(string) (bool, bool, error) {
+		if h.stateErr != nil {
+			return false, false, h.stateErr
+		}
+		return h.honours || h.fq, h.fq, nil
+	}
 	cfg.InstallFQ = func(string) (bool, error) {
+		if h.ackLost {
+			h.fq = true
+			return false, errors.New("receive acknowledgment: no buffer space available")
+		}
 		if h.raced {
 			h.honours = true
 			return false, nil
@@ -1235,6 +1246,8 @@ func TestPreviousProcessFQIsRemoved(t *testing.T) {
 	if !h.c.State().FQInstalled {
 		t.Fatal("a previous process's fq not recognised")
 	}
+	syncs := 0
+	h.c.cfg.SyncFile = func(*os.File) error { syncs++; return nil }
 	if _, err := h.c.Sweep(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -1244,6 +1257,66 @@ func TestPreviousProcessFQIsRemoved(t *testing.T) {
 	h.settle()
 	if h.host.fq || h.c.State().FQInstalled {
 		t.Fatal("a previous process's fq kept with nothing sleeping")
+	}
+	if syncs != 0 {
+		t.Fatalf("removing fq wrote the state %d times", syncs)
+	}
+}
+
+// TestLostFQAcknowledgmentKeepsOwnership pins that an fq the kernel
+// installed though its acknowledgment was lost is still removed once
+// nothing sleeps.
+func TestLostFQAcknowledgmentKeepsOwnership(t *testing.T) {
+	h := newHarness(t)
+	h.host.ackLost = true
+	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
+	h.prepare(sleepy)
+	if err := h.c.ActivateForNewConnections(context.Background(), sleepy); err == nil {
+		t.Fatal("activation succeeded though fq could not be installed")
+	}
+	if !h.host.fq || !h.c.State().FQInstalled {
+		t.Fatalf("fq installed despite the lost acknowledgment not taken for ours: fq %v state %+v", h.host.fq, h.c.State())
+	}
+	h.settle()
+	if h.host.fq {
+		t.Fatal("fq kept after the activation that needed it failed")
+	}
+}
+
+// TestFQReadFailureAtStartChangesNothing pins that a start that cannot
+// read the root qdisc, and the shutdown after it, leave the state file,
+// the pinned flows, the offloads and fq as they were.
+func TestFQReadFailureAtStartChangesNothing(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
+	h.prepare(sleepy)
+	h.activate(sleepy)
+	id := h.id(sleepy)
+	h.dp.flows[id] = 1
+	before, err := os.ReadFile(h.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.host.stateErr = errors.New("list qdiscs: no buffer space available")
+	flows := h.dp.flows
+	h.dp = newFakeDatapath()
+	h.dp.flows = flows
+	h.cfg.Datapath = h.dp
+	h.c = New(h.cfg, nil)
+	if err := h.c.Start(ctx); err == nil {
+		t.Fatal("start succeeded without reading the root qdisc")
+	}
+	if err := h.c.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(h.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) || h.dp.flows[id] != 1 || !h.host.offloadsOff || !h.host.fq || len(h.dp.events) != 0 {
+		t.Fatalf("failed start changed something: state equal %v flows %v offloads off %v fq %v events %v",
+			string(after) == string(before), h.dp.flows, h.host.offloadsOff, h.host.fq, h.dp.events)
 	}
 }
 

@@ -275,20 +275,31 @@ func New(cfg Config, log Logger) *Controller {
 // generation, and attaches the datapath. State that is invalid, or names a
 // strategy the datapath rejects, is quarantined: the adapter starts with no
 // generations, reachable but unhealthy until an activation succeeds. An
-// operational failure to read the state or load a generation it names
-// (memory, permissions), or a configured interface other than the one its
-// recorded offloads belong to, changes nothing: the state file, the pinned
-// flows, the offloads and the fq root stay as they are for a later start,
-// and Close leaves them too.
+// operational failure to read the root qdisc or the state, or to load a
+// generation the state names (memory, permissions), or a configured
+// interface other than the one its recorded offloads belong to, changes
+// nothing: the state file, the pinned flows, the offloads and the fq root
+// stay as they are for a later start, and Close leaves them too.
 func (c *Controller) Start(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// An fq a previous process installed is this one's to remove once
+	// nothing sleeps. A failure to read it is operational: nothing has
+	// changed yet, and Close changes nothing either.
+	if c.cfg.Iface != "" {
+		_, mine, err := c.cfg.FQState(c.cfg.Iface)
+		if err != nil {
+			c.closed = true
+			return fmt.Errorf("read qdisc of %s: %w", c.cfg.Iface, err)
+		}
+		c.fq = mine
+	}
 	if err := c.loadLocked(); err != nil {
 		var oe *operationalError
 		if errors.As(err, &oe) {
 			// The offloads the state records, and the fq root, belong
 			// to the generations this process could not load.
-			c.offloads, c.closed = nil, true
+			c.offloads, c.fq, c.closed = nil, false, true
 			return fmt.Errorf("load adapter state: %w", err)
 		}
 		quarantined, quarantineErr := c.quarantineStateLocked()
@@ -309,15 +320,6 @@ func (c *Controller) Start(ctx context.Context) error {
 	}
 	if err := c.persistLocked(); err != nil {
 		return err
-	}
-	// An fq a previous process installed is this one's to remove once
-	// nothing sleeps.
-	if c.cfg.Iface != "" {
-		_, mine, err := c.cfg.FQState(c.cfg.Iface)
-		if err != nil {
-			return fmt.Errorf("read qdisc of %s: %w", c.cfg.Iface, err)
-		}
-		c.fq = mine
 	}
 	if err := c.reconcileHostLocked(ctx); err != nil {
 		return err
@@ -987,6 +989,12 @@ func (c *Controller) ensureFQLocked() error {
 	}
 	installed, err := c.cfg.InstallFQ(c.cfg.Iface)
 	if err != nil {
+		// The kernel applies a request before acknowledging it, and the
+		// acknowledgment can be lost (ENOBUFS): an fq installed anyway
+		// must still be removed once nothing sleeps.
+		if _, mine, perr := c.cfg.FQState(c.cfg.Iface); perr == nil {
+			c.fq = mine
+		}
 		return err
 	}
 	if installed {
