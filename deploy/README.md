@@ -56,9 +56,9 @@ RX checksum verification is left on, including on virtio NICs that report
 `rx-checksumming: on [fixed]`: it does not change packet bytes.
 
 Both changes are persisted in the adapter state before they are made and undone
-once no generation that needs them has a connection left in the flow table, or
-when the sidecar stops; `fq` stays 10 seconds longer, for the packets it still
-holds. A sidecar that cannot read its state or load a generation it names for
+once no generation that needs them has a connection left in the flow table
+(`fq` at the first sweep at least 10 seconds after that, for the packets it
+still holds), or at once when the sidecar stops. A sidecar that cannot read its state or load a generation it names for
 an operational reason leaves them, as the state records them, for the next
 start. A sidecar with no strategy leaves the
 NIC alone.
@@ -217,7 +217,8 @@ table, a BPF LRU hash of `--flow-table-size` entries (default 262144). Every
 later packet of the connection, in both directions, runs that generation's
 program. A connection with no entry (one that predates activation, or one the
 LRU evicted from a full table) passes unprocessed; it is never given another
-generation's strategy.
+generation's strategy. Changing `--flow-table-size` replaces the pinned table
+at the next start, so open connections pass unprocessed after it.
 
 The flow table is pinned, so it outlives the process: after a restart or
 upgrade, open connections continue on their generation. While no process is

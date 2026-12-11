@@ -74,7 +74,7 @@ Scope is **IPv4/TCP only** (no UDP, no IPv6), matching the library. It needs
   a redirected clone waits in the CPU's backlog while the packet itself goes
   up the stack at once, so several inbound outputs are all clones and the
   original is dropped; if no clone could be sent, the original passes and
-  counts as an error. Inbound clones are redirected with
+  counts as an error (it is dropped only if restoring it into the skb fails). Inbound clones are redirected with
   `BPF_F_INGRESS`.
 - **Sleep** sets the packet's delivery time (EDT). Only the `fq` qdisc honours
   it, so while a generation that sleeps is serving, the controller installs
@@ -157,7 +157,9 @@ Generation IDs are 1..4095. The flow table is a BPF LRU hash keyed by the
 connection's 4-tuple, holding its generation, the client's ISN, FIN/RST bits
 and the time it last saw a packet (`--flow-table-size` entries, 262144 by
 default). A connection evicted from a full table passes unprocessed from then
-on; it is never given another generation's strategy.
+on; it is never given another generation's strategy. A start with another
+`--flow-table-size` than the pinned table's replaces the table before it reads
+any state, so every open connection passes unprocessed from then on.
 
 A connection counts towards its generation's drain until it is reset (and
 sends nothing more), both sides have sent FIN, it has been half-closed and silent for two minutes, or it
@@ -193,8 +195,9 @@ rejects, is durably quarantined; the sidecar stays inactive and reports
 unhealthy while the loopback lifecycle remains available, and the next
 successful activation clears it. A restart that cannot read the state or load a
 generation it names for an operational reason (memory, permissions) exits with
-an error and changes nothing: the state file, the flow table and the host
-settings it records stay for the next start. Production
+an error and leaves the state file, the flow table and the host settings it
+records for the next start; only a changed `--flow-table-size` has replaced
+the flow table by then (see above). Production
 authoritative mode requires a nonempty `--adapter-state-file`.
 
 The lifecycle status exposes only the canonical artifact digest: bare lowercase
