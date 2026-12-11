@@ -1,0 +1,74 @@
+package bpfc
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/getlantern/geneva"
+	"github.com/getlantern/geneva/strategy"
+)
+
+var testKernel = Kernel{
+	CastToKernCtx: 1,
+	IPSummedByte:  128,
+	IPSummedShift: 5,
+	CsumStart:     160,
+	CsumOffset:    162,
+	NetworkHeader: 180,
+}
+
+func testTarget(ingress bool) Target {
+	l, err := NewLayout(1500, 16)
+	if err != nil {
+		panic(err)
+	}
+	return Target{Layout: l, Kernel: testKernel, L2: 14, Ingress: ingress}
+}
+
+func TestCompileLibraryStrategies(t *testing.T) {
+	for _, s := range geneva.Strategies {
+		st, err := strategy.ParseStrategy(s)
+		if err != nil {
+			t.Fatalf("parse %q: %v", s, err)
+		}
+		for _, ingress := range []bool{false, true} {
+			f := st.Outbound
+			if ingress {
+				f = st.Inbound
+			}
+			d, err := Compile(f, testTarget(ingress))
+			if err != nil {
+				t.Errorf("compile %q (ingress %v): %v", s, ingress, err)
+				continue
+			}
+			if _, err := d.Program.Compile(); err != nil {
+				t.Errorf("codegen %q (ingress %v): %v", s, ingress, err)
+			}
+		}
+	}
+}
+
+func TestCompileRejectsInboundSleep(t *testing.T) {
+	st, err := strategy.ParseStrategy(`\/ [TCP:flags:SA]-sleep{0.1}-|`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Compile(st.Inbound, testTarget(true))
+	if !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("got %v, want ErrUnsupported", err)
+	}
+	if _, err := Compile(st.Inbound, testTarget(false)); err != nil {
+		t.Fatalf("outbound sleep: %v", err)
+	}
+}
+
+func TestCompileRejectsTooManyBuffers(t *testing.T) {
+	st, err := strategy.ParseStrategy(`[TCP:flags:PA]-fragment{tcp:-1:True}(fragment{tcp:-1:True}(fragment{tcp:-1:True}(fragment{tcp:-1:True}(fragment{tcp:-1:True}(fragment{tcp:-1:True}(fragment{tcp:-1:True}(fragment{tcp:-1:True}(fragment{tcp:-1:True},),),),),),),),)-| \/`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Compile(st.Outbound, testTarget(false))
+	if !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("got %v, want ErrUnsupported", err)
+	}
+}
