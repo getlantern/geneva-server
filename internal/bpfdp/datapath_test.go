@@ -385,25 +385,20 @@ func TestDatapathSleep(t *testing.T) {
 	r := newRig(t)
 	d := r.open(Config{})
 	r.serve()
-	var honours bool
+	var honours, mine bool
 	var err error
-	r.in(r.server, func() { honours, err = HonoursDelay("v0") })
-	if err != nil || honours {
-		t.Fatalf("default qdisc honours delay: %v %v", honours, err)
+	r.in(r.server, func() { honours, mine, err = FQState("v0") })
+	if err != nil || honours || mine {
+		t.Fatalf("default qdisc: honours %v ours %v, %v", honours, mine, err)
 	}
 	var installed bool
 	r.in(r.server, func() { installed, err = InstallFQ("v0") })
 	if err != nil || !installed {
 		t.Fatalf("install: %v, %v", installed, err)
 	}
-	var mine bool
-	r.in(r.server, func() { mine, err = OwnsFQ("v0") })
-	if err != nil || !mine {
-		t.Fatalf("installed fq not recognised as ours: %v, %v", mine, err)
-	}
-	r.in(r.server, func() { honours, err = HonoursDelay("v0") })
-	if err != nil || !honours {
-		t.Fatalf("fq does not honour delay: %v %v", honours, err)
+	r.in(r.server, func() { honours, mine, err = FQState("v0") })
+	if err != nil || !honours || !mine {
+		t.Fatalf("installed fq: honours %v ours %v, %v", honours, mine, err)
 	}
 	load(t, d, 1, `[TCP:flags:SA]-sleep{0.4}-| \/`)
 	if !d.Delays(1) {
@@ -425,9 +420,9 @@ func TestDatapathSleep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.in(r.server, func() { honours, err = HonoursDelay("v0") })
-	if err != nil || honours {
-		t.Fatalf("after restore: %v %v", honours, err)
+	r.in(r.server, func() { honours, mine, err = FQState("v0") })
+	if err != nil || honours || mine {
+		t.Fatalf("after restore: honours %v ours %v, %v", honours, mine, err)
 	}
 	// An fq someone else installed is neither replaced nor removed.
 	if out, err := exec.Command("tc", "-n", r.server, "qdisc", "replace", "dev", "v0", "root", "handle", "1:", "fq").CombinedOutput(); err != nil {
@@ -441,9 +436,9 @@ func TestDatapathSleep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.in(r.server, func() { honours, err = HonoursDelay("v0") })
-	if err != nil || !honours {
-		t.Fatalf("another fq was removed: %v %v", honours, err)
+	r.in(r.server, func() { honours, mine, err = FQState("v0") })
+	if err != nil || !honours || mine {
+		t.Fatalf("another fq: honours %v ours %v, %v", honours, mine, err)
 	}
 }
 

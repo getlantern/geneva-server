@@ -56,6 +56,7 @@ func newTestController(t *testing.T, stateFile string) *steering.Controller {
 	cfg.CaptureOffloads = func(context.Context, string, string) (*netdev.Original, error) {
 		return &netdev.Original{Interface: "eth0"}, nil
 	}
+	cfg.FQState = func(string) (bool, bool, error) { return false, false, nil }
 	c := steering.New(cfg, nil)
 	if err := c.Start(context.Background()); err != nil {
 		t.Fatal(err)

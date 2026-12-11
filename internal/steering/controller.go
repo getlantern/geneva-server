@@ -90,14 +90,15 @@ type Config struct {
 	CaptureOffloads func(context.Context, string, string) (*netdev.Original, error)
 	DisableOffloads func(context.Context, string, *netdev.Original) error
 	RestoreOffloads func(context.Context, string, *netdev.Original) error
-	// HonoursDelay, InstallFQ and RestoreFQ manage the fq root qdisc a
-	// generation that sleeps needs.
-	HonoursDelay func(iface string) (bool, error)
+	// FQState, InstallFQ and RestoreFQ manage the fq root qdisc a
+	// generation that sleeps needs. FQState reports whether the root
+	// honours delivery times and whether it is the fq InstallFQ installs.
+	FQState func(iface string) (honours, ours bool, err error)
 	// InstallFQ reports whether it installed fq; false when a root that
 	// honours delivery times appeared in the meantime.
 	InstallFQ func(iface string) (bool, error)
-	// OwnsFQ reports whether the root is the fq InstallFQ installed.
-	OwnsFQ    func(iface string) (bool, error)
+	// RestoreFQ removes the root only when it is the fq InstallFQ
+	// installs.
 	RestoreFQ func(iface string) error
 	// Now is the clock; it defaults to time.Now.
 	Now func() time.Time
@@ -167,14 +168,12 @@ type State struct {
 }
 
 type persistedState struct {
-	Version   int              `json:"version"`
-	ActiveNew uint32           `json:"active_new_generation,omitempty"`
-	Previous  uint32           `json:"previous_generation,omitempty"`
-	Unsafe    bool             `json:"unsafe"`
-	Failure   string           `json:"integrity_failure,omitempty"`
-	Offloads  *netdev.Original `json:"offload_original,omitempty"`
-	// FQ names the interface whose root fq the controller installed.
-	FQ          string            `json:"fq_interface,omitempty"`
+	Version     int               `json:"version"`
+	ActiveNew   uint32            `json:"active_new_generation,omitempty"`
+	Previous    uint32            `json:"previous_generation,omitempty"`
+	Unsafe      bool              `json:"unsafe"`
+	Failure     string            `json:"integrity_failure,omitempty"`
+	Offloads    *netdev.Original  `json:"offload_original,omitempty"`
 	Generations []generationState `json:"generations"`
 }
 
@@ -193,7 +192,10 @@ type Controller struct {
 	unsafe   bool
 	failure  string
 	offloads *netdev.Original
-	fq       bool
+	// fq is whether the root qdisc is the fq InstallFQ installs, by its
+	// handle, whichever process installed it. Start and every
+	// reconciliation that needs fq read it from the kernel.
+	fq bool
 	// hostSteering and hostDelays are whether, at the last host
 	// reconciliation, a generation that acts on packets, or one that
 	// delays them, could still receive them.
@@ -246,11 +248,8 @@ func New(cfg Config, log Logger) *Controller {
 			return original.Restore(ctx, path)
 		}
 	}
-	if cfg.HonoursDelay == nil {
-		cfg.HonoursDelay = bpfdp.HonoursDelay
-	}
-	if cfg.OwnsFQ == nil {
-		cfg.OwnsFQ = bpfdp.OwnsFQ
+	if cfg.FQState == nil {
+		cfg.FQState = bpfdp.FQState
 	}
 	if cfg.InstallFQ == nil {
 		cfg.InstallFQ = bpfdp.InstallFQ
@@ -278,18 +277,18 @@ func New(cfg Config, log Logger) *Controller {
 // generations, reachable but unhealthy until an activation succeeds. An
 // operational failure to read the state or load a generation it names
 // (memory, permissions), or a configured interface other than the one its
-// host settings belong to, changes nothing: the state file, the pinned flows
-// and the host settings it records stay as they are for a later start, and
-// Close leaves them too.
+// recorded offloads belong to, changes nothing: the state file, the pinned
+// flows, the offloads and the fq root stay as they are for a later start,
+// and Close leaves them too.
 func (c *Controller) Start(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.loadLocked(); err != nil {
 		var oe *operationalError
 		if errors.As(err, &oe) {
-			// The host settings the state records belong to the
-			// generations this process could not load.
-			c.offloads, c.fq, c.closed = nil, false, true
+			// The offloads the state records, and the fq root, belong
+			// to the generations this process could not load.
+			c.offloads, c.closed = nil, true
 			return fmt.Errorf("load adapter state: %w", err)
 		}
 		quarantined, quarantineErr := c.quarantineStateLocked()
@@ -311,6 +310,15 @@ func (c *Controller) Start(ctx context.Context) error {
 	if err := c.persistLocked(); err != nil {
 		return err
 	}
+	// An fq a previous process installed is this one's to remove once
+	// nothing sleeps.
+	if c.cfg.Iface != "" {
+		_, mine, err := c.cfg.FQState(c.cfg.Iface)
+		if err != nil {
+			return fmt.Errorf("read qdisc of %s: %w", c.cfg.Iface, err)
+		}
+		c.fq = mine
+	}
 	if err := c.reconcileHostLocked(ctx); err != nil {
 		return err
 	}
@@ -326,10 +334,10 @@ func (c *Controller) Start(ctx context.Context) error {
 	return nil
 }
 
-// Close restores the NIC offloads and qdisc the controller changed and
-// refuses lifecycle changes from then on. The caller detaches the datapath
-// first. After a Start that failed for an operational reason it does
-// nothing.
+// Close restores the NIC offloads the controller changed, removes the fq
+// root it or a previous process installed, and refuses lifecycle changes
+// from then on. The caller detaches the datapath first. After a Start that
+// failed for an operational reason it does nothing.
 func (c *Controller) Close(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -967,52 +975,25 @@ func (c *Controller) applyHostLocked(ctx context.Context, gens []*generationStat
 }
 
 // ensureFQLocked installs fq unless the root qdisc already honours
-// delivery times. Ownership is durable before the qdisc changes, so a
-// recorded ownership may name an install that never happened (a crash in
-// between) or that a reboot undid: the qdisc is checked either way.
+// delivery times.
 func (c *Controller) ensureFQLocked() error {
-	ok, err := c.cfg.HonoursDelay(c.cfg.Iface)
+	honours, mine, err := c.cfg.FQState(c.cfg.Iface)
 	if err != nil {
 		return fmt.Errorf("read qdisc of %s: %w", c.cfg.Iface, err)
 	}
-	if ok {
-		if !c.fq {
-			return nil
-		}
-		// Recorded as ours: still ours, or replaced by someone else while
-		// this process was down?
-		mine, err := c.cfg.OwnsFQ(c.cfg.Iface)
-		if err != nil || mine {
-			return err
-		}
-		c.fq = false
-		return c.persistLocked()
-	}
-	verb := "reinstalled"
-	if !c.fq {
-		verb = "installed"
-		c.fq = true
-		if err := c.persistLocked(); err != nil {
-			c.fq = false
-			return err
-		}
+	c.fq = mine
+	if honours {
+		return nil
 	}
 	installed, err := c.cfg.InstallFQ(c.cfg.Iface)
-	if err != nil || !installed {
-		// Not ours: none was installed, or one someone else put there
-		// serves.
-		c.fq = false
-		return errors.Join(err, c.persistLocked())
+	if err != nil {
+		return err
 	}
-	c.log.Infof("%s fq root qdisc on %s for delayed packets", verb, c.cfg.Iface)
+	if installed {
+		c.fq = true
+		c.log.Infof("installed fq root qdisc on %s for delayed packets", c.cfg.Iface)
+	}
 	return nil
-}
-
-func (c *Controller) fqInterfaceLocked() string {
-	if c.fq {
-		return c.cfg.Iface
-	}
-	return ""
 }
 
 func (c *Controller) restoreFQLocked() error {
@@ -1024,7 +1005,7 @@ func (c *Controller) restoreFQLocked() error {
 	}
 	c.fq = false
 	c.log.Infof("removed fq root qdisc from %s", c.cfg.Iface)
-	return c.persistLocked()
+	return nil
 }
 
 func (c *Controller) ensureOffloadsDown(ctx context.Context) error {
@@ -1089,7 +1070,7 @@ func (c *Controller) persistLocked() (retErr error) {
 	}()
 	s := persistedState{
 		Version: persistedStateVersion, ActiveNew: c.activeNew, Previous: c.previous,
-		Unsafe: c.unsafe, Failure: c.failure, Offloads: c.offloads, FQ: c.fqInterfaceLocked(),
+		Unsafe: c.unsafe, Failure: c.failure, Offloads: c.offloads,
 		Generations: make([]generationState, 0, len(c.generations)),
 	}
 	for _, g := range c.generations {
@@ -1200,18 +1181,19 @@ func (c *Controller) loadLocked() (retErr error) {
 	if s.Version != persistedStateVersion {
 		return fmt.Errorf("unsupported adapter state version %d", s.Version)
 	}
-	owner, err := hostOwner(s)
-	if err != nil {
-		return err
+	if s.Offloads != nil {
+		if !validInterfaceName(s.Offloads.Interface) {
+			return fmt.Errorf("persisted offload owner names no valid interface: %q", s.Offloads.Interface)
+		}
+		// A configured interface other than the recorded owner's is a
+		// configuration error, not invalid state: nothing may change.
+		if s.Offloads.Interface != c.cfg.Iface {
+			return &operationalError{err: fmt.Errorf("persisted offloads belong to interface %q, configured interface is %q", s.Offloads.Interface, c.cfg.Iface)}
+		}
 	}
-	// A configured interface other than the recorded owner's is a
-	// configuration error, not invalid state: nothing may change.
-	if owner != "" && owner != c.cfg.Iface {
-		return &operationalError{err: fmt.Errorf("persisted host settings belong to interface %q, configured interface is %q", owner, c.cfg.Iface)}
-	}
-	// Host ownership is kept even when the generations cannot be loaded, so
-	// startup restores what a previous process changed.
-	c.offloads, c.fq = s.Offloads, s.FQ != ""
+	// Offload ownership is kept even when the generations cannot be
+	// loaded, so startup restores what a previous process changed.
+	c.offloads = s.Offloads
 	if len(s.Generations) > c.cfg.MaxGenerations {
 		return fmt.Errorf("adapter state has %d generations, exceeding configured maximum %d", len(s.Generations), c.cfg.MaxGenerations)
 	}
@@ -1293,28 +1275,6 @@ func (c *Controller) loadLocked() (retErr error) {
 	return nil
 }
 
-// hostOwner is the interface the host settings in s belong to, or "" for
-// none. Records that name no interface, or two, are invalid state.
-func hostOwner(s persistedState) (string, error) {
-	owner := ""
-	if s.Offloads != nil {
-		if !validInterfaceName(s.Offloads.Interface) {
-			return "", fmt.Errorf("persisted offload owner names no valid interface: %q", s.Offloads.Interface)
-		}
-		owner = s.Offloads.Interface
-	}
-	if s.FQ != "" {
-		if !validInterfaceName(s.FQ) {
-			return "", fmt.Errorf("persisted qdisc owner names no valid interface: %q", s.FQ)
-		}
-		if owner != "" && owner != s.FQ {
-			return "", fmt.Errorf("persisted offload and qdisc owners name %q and %q", owner, s.FQ)
-		}
-		owner = s.FQ
-	}
-	return owner, nil
-}
-
 // validInterfaceName reports whether Linux accepts name for an interface
 // (dev_valid_name).
 func validInterfaceName(name string) bool {
@@ -1331,7 +1291,7 @@ func validInterfaceName(name string) bool {
 }
 
 // operationalError is a failure to read durable state, to load a
-// generation it names, or to match its host ownership to the
+// generation it names, or to match its offload ownership to the
 // configuration, that says nothing about the state: the same state can
 // load on a later start.
 type operationalError struct{ err error }

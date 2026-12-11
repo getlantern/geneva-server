@@ -10,9 +10,10 @@ import (
 )
 
 // A strategy that sleeps hands packets to the qdisc with a delivery time;
-// only fq honours it. HonoursDelay reports whether the interface's root
-// qdisc does; InstallFQ replaces a kernel-default root with fq, and
-// RestoreFQ undoes that.
+// only fq honours it. FQState reports whether the interface's root qdisc
+// does; InstallFQ replaces a kernel-default root with fq, and RestoreFQ
+// undoes that. The fq's handle marks it as geneva-server's: nothing about
+// it is recorded elsewhere.
 
 const (
 	tcHRoot   = 0xffffffff
@@ -37,23 +38,24 @@ func rtnl() (*netlink.Conn, error) {
 	return c, nil
 }
 
-// HonoursDelay reports whether packets leaving the interface go through fq.
-func HonoursDelay(iface string) (bool, error) {
+// FQState reports whether packets leaving the interface go through fq,
+// and whether its root is the fq InstallFQ installs.
+func FQState(iface string) (honours, ours bool, err error) {
 	ifc, err := net.InterfaceByName(iface)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	c, err := rtnl()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer func() { _ = c.Close() }()
 	qs, err := listQdiscs(c, ifc.Index)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	root, ok := rootOf(qs)
-	return ok && honoursTstamp(root, qs), nil
+	return ok && honoursTstamp(root, qs), ok && isOurs(root), nil
 }
 
 // InstallFQ puts fq at the interface's root in place of the kernel's
@@ -97,39 +99,12 @@ func InstallFQ(iface string) (bool, error) {
 		Data: append(tcmsg(ifc.Index, fqHandle, tcHRoot), attrs...),
 	})
 	if err != nil {
-		// The kernel applies a request before acknowledging it, and the
-		// acknowledgment itself can fail (ENOBUFS): look.
-		if qs, lerr := listQdiscs(c, ifc.Index); lerr == nil {
-			if root, ok := rootOf(qs); ok && ours(root) {
-				return true, nil
-			}
-		}
 		return false, fmt.Errorf("install fq on %s: %w", iface, err)
 	}
 	return true, nil
 }
 
-// OwnsFQ reports whether the interface's root is the fq InstallFQ
-// installed.
-func OwnsFQ(iface string) (bool, error) {
-	ifc, err := net.InterfaceByName(iface)
-	if err != nil {
-		return false, err
-	}
-	c, err := rtnl()
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = c.Close() }()
-	qs, err := listQdiscs(c, ifc.Index)
-	if err != nil {
-		return false, err
-	}
-	root, ok := rootOf(qs)
-	return ok && ours(root), nil
-}
-
-func ours(q qdisc) bool { return q.kind == "fq" && q.handle == fqHandle }
+func isOurs(q qdisc) bool { return q.kind == "fq" && q.handle == fqHandle }
 
 // RestoreFQ deletes the fq root InstallFQ installed, which brings back the
 // kernel's default qdisc.
@@ -148,7 +123,7 @@ func RestoreFQ(iface string) error {
 		return err
 	}
 	root, ok := rootOf(qs)
-	if !ok || !ours(root) {
+	if !ok || !isOurs(root) {
 		// Someone replaced it since; it is not ours to remove.
 		return nil
 	}

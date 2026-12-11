@@ -194,8 +194,8 @@ type fakeHost struct {
 	preDisabled bool
 	gsoOnly     bool // only gso_max_segs needs lowering
 	restoreErr  error
-	fq          bool
-	honours     bool
+	fq          bool // the root is the fq InstallFQ installs
+	honours     bool // the root is someone else's fq
 	raced       bool // someone else's fq appears as InstallFQ runs
 }
 
@@ -219,8 +219,7 @@ func (h *fakeHost) configure(cfg *Config) {
 		h.offloadsOff = false
 		return nil
 	}
-	cfg.HonoursDelay = func(string) (bool, error) { return h.honours || h.fq, nil }
-	cfg.OwnsFQ = func(string) (bool, error) { return h.fq, nil }
+	cfg.FQState = func(string) (bool, bool, error) { return h.honours || h.fq, h.fq, nil }
 	cfg.InstallFQ = func(string) (bool, error) {
 		if h.raced {
 			h.honours = true
@@ -954,8 +953,8 @@ func TestSleepingGenerationOwnsFQ(t *testing.T) {
 		t.Fatal("fq kept after the sleeping generation went")
 	}
 
-	// Ownership recorded before an install that a crash or reboot lost:
-	// the next start installs fq again.
+	// fq a reboot removed while a sleeping generation is active: the next
+	// start installs it again.
 	lost := newHarness(t)
 	ls := lifecycleArtifact(t, "sleepy", sleepDNA)
 	lost.prepare(ls)
@@ -963,7 +962,7 @@ func TestSleepingGenerationOwnsFQ(t *testing.T) {
 	lost.host.fq = false
 	lost.restart()
 	if !lost.host.fq || !lost.c.State().FQInstalled {
-		t.Fatal("fq not reinstalled under recorded ownership")
+		t.Fatal("fq not reinstalled for the active sleeping generation")
 	}
 
 	// An fq the operator installed is never claimed.
@@ -1049,8 +1048,8 @@ func TestCanceledContextChangesNothing(t *testing.T) {
 
 // TestRestartOperationalFailureChangesNothing pins that a start that fails
 // for an operational reason, and the shutdown after it, leave the state
-// file, every generation's pinned flows and the host settings the state
-// records as they were, so a later start resumes them.
+// file, every generation's pinned flows, the offloads and fq as they were,
+// so a later start resumes them.
 func TestRestartOperationalFailureChangesNothing(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
@@ -1226,63 +1225,25 @@ func TestRestartStateReadFailureKeepsState(t *testing.T) {
 	}
 }
 
-// TestFQOwnershipNamesInterface pins that host ownership recorded for one
-// interface is never applied to another: a start on a different --iface
-// refuses and changes nothing, and the start with the right one resumes.
-func TestFQOwnershipNamesInterface(t *testing.T) {
+// TestPreviousProcessFQIsRemoved pins that fq is ours by its handle: an
+// fq a previous process installed is removed once its delayed packets
+// could have left, though nothing records it.
+func TestPreviousProcessFQIsRemoved(t *testing.T) {
 	h := newHarness(t)
-	h.host.preDisabled = true // no offload ownership, only fq
-	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
-	h.prepare(sleepy)
-	h.activate(sleepy)
-	id := h.id(sleepy)
-	h.dp.flows[id] = 1
-	before, err := os.ReadFile(h.state)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	flows := h.dp.flows
-	h.dp = newFakeDatapath()
-	h.dp.flows = flows
-	h.cfg.Datapath = h.dp
-	h.cfg.Iface = "eth1"
-	h.c = New(h.cfg, nil)
-	if err := h.c.Start(context.Background()); err == nil {
-		t.Fatal("start accepted eth0's ownership on eth1")
-	}
-	if err := h.c.Close(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	after, err := os.ReadFile(h.state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(after) != string(before) || h.dp.flows[id] != 1 || !h.host.fq {
-		t.Fatalf("mismatched start changed something: state equal %v flows %v fq %v",
-			string(after) == string(before), h.dp.flows, h.host.fq)
-	}
-	if matches, _ := filepath.Glob(h.state + ".quarantine-*"); len(matches) != 0 {
-		t.Fatalf("state quarantined: %v", matches)
-	}
-
-	// The right interface resumes ownership of the fq still installed, and
-	// gives it back once nothing needs it.
-	h.cfg.Iface = "eth0"
+	h.host.fq = true
 	h.restart()
-	if !h.c.State().FQInstalled || h.dp.active != id {
-		t.Fatalf("ownership not resumed: %+v", h.c.State())
+	if !h.c.State().FQInstalled {
+		t.Fatal("a previous process's fq not recognised")
 	}
-	if err := h.c.DeactivateForNewConnections(context.Background(), sleepy.Identity()); err != nil {
+	if _, err := h.c.Sweep(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	delete(h.dp.flows, id)
-	if _, err := h.c.Drain(context.Background(), sleepy.Identity()); err != nil {
-		t.Fatal(err)
+	if !h.host.fq {
+		t.Fatal("fq removed before the longest delay passed")
 	}
 	h.settle()
-	if h.host.fq {
-		t.Fatal("resumed fq ownership not given back")
+	if h.host.fq || h.c.State().FQInstalled {
+		t.Fatal("a previous process's fq kept with nothing sleeping")
 	}
 }
 
@@ -1375,12 +1336,9 @@ func TestOffloadOwnershipNamesInterface(t *testing.T) {
 func TestMalformedOwnershipIsQuarantined(t *testing.T) {
 	for name, mutate := range map[string]func(*persistedState){
 		"offloads without interface": func(s *persistedState) { s.Offloads = &netdev.Original{} },
-		"impossible interface name":  func(s *persistedState) { s.FQ = "eth/0" },
-		"interface name with NUL":    func(s *persistedState) { s.FQ = "eth0\x00" },
-		"owners disagree": func(s *persistedState) {
-			s.Offloads = &netdev.Original{Interface: "eth0"}
-			s.FQ = "eth1"
-		},
+		"impossible interface name":  func(s *persistedState) { s.Offloads = &netdev.Original{Interface: "eth/0"} },
+		"interface name with NUL":    func(s *persistedState) { s.Offloads = &netdev.Original{Interface: "eth0\x00"} },
+		"interface name with 0xa0":   func(s *persistedState) { s.Offloads = &netdev.Original{Interface: "eth0\u00a0"} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
@@ -1408,7 +1366,7 @@ func TestMalformedOwnershipIsQuarantined(t *testing.T) {
 }
 
 // TestRacedFQIsNotOwned pins that an fq root someone else installed just
-// before ours is not recorded as ours.
+// before ours is not taken for ours.
 func TestRacedFQIsNotOwned(t *testing.T) {
 	h := newHarness(t)
 	h.host.raced = true
@@ -1416,19 +1374,12 @@ func TestRacedFQIsNotOwned(t *testing.T) {
 	h.prepare(sleepy)
 	h.activate(sleepy)
 	if h.c.State().FQInstalled {
-		t.Fatal("someone else's fq recorded as ours")
-	}
-	b, err := os.ReadFile(h.state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(b), "fq_interface") {
-		t.Fatalf("someone else's fq persisted as ours:\n%s", b)
+		t.Fatal("someone else's fq taken for ours")
 	}
 }
 
-// TestReplacedFQIsDisowned pins that an fq recorded as ours that someone
-// replaced while the process was down is not claimed on restart.
+// TestReplacedFQIsDisowned pins that an fq of ours someone replaced while
+// the process was down is not taken for ours on restart.
 func TestReplacedFQIsDisowned(t *testing.T) {
 	h := newHarness(t)
 	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
@@ -1437,9 +1388,6 @@ func TestReplacedFQIsDisowned(t *testing.T) {
 	h.host.fq, h.host.honours = false, true // the operator's fq now
 	h.restart()
 	if h.c.State().FQInstalled {
-		t.Fatal("someone else's fq claimed on restart")
-	}
-	if b, _ := os.ReadFile(h.state); strings.Contains(string(b), "fq_interface") {
-		t.Fatalf("stale fq ownership kept:\n%s", b)
+		t.Fatal("someone else's fq taken for ours on restart")
 	}
 }
