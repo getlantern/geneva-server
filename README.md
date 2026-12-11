@@ -170,9 +170,10 @@ generation's programs only once none of its connections is live, and removes
 its remaining entries, so a reused ID never inherits flows. A drained
 generation's idle connections still run its programs if they wake up, and so
 does a reset one until the sweep removes its entry, so NIC offloads and fq stay
-as that generation needs them while it has any entry; the drain or sweep that
-leaves none restores them, fq only after the longest delay (10 s), as removing
-it frees the packets it holds.
+as that generation needs them while it has any entry. The drain or sweep that
+leaves none restores the offloads and starts a 10-second hold on fq, the
+longest delay, as removing it frees the packets it holds; a reconciliation
+after the hold removes it.
 
 Activation loads nothing: preparing a generation compiles and verifies its
 programs and installs them in the dispatchers' program arrays, and activation
@@ -196,9 +197,9 @@ rejects, is durably quarantined; the sidecar stays inactive and reports
 unhealthy while the loopback lifecycle remains available, and the next
 successful activation clears it. A restart that cannot read the state or load a
 generation it names for an operational reason (memory, permissions), or whose
-`--iface` is not the one the recorded host settings belong to, exits with
-an error and leaves the state file, the flow table and the host settings it
-records for the next start; only a changed `--flow-table-size` has replaced
+`--iface` is not the one the recorded offloads belong to, exits with an error
+and leaves the state file, the flow table, the offloads and fq for the next
+start; only a changed `--flow-table-size` has replaced
 the flow table by then (see above). Production
 authoritative mode requires a nonempty `--adapter-state-file`.
 

@@ -55,19 +55,21 @@ change, or a veth peer's TSO skb) passes unprocessed and counts as an error.
 RX checksum verification is left on, including on virtio NICs that report
 `rx-checksumming: on [fixed]`: it does not change packet bytes.
 
-Both changes are persisted in the adapter state before they are made and undone
-once no active or draining generation needs them and no drained one has a
-connection left in the flow table, or at once when the sidecar stops. A
+The offload changes are persisted in the adapter state before they are made.
+Both changes are undone once no active or draining generation needs them and no
+drained one has a connection left in the flow table, or at once when the
+sidecar stops. A
 generation stays draining until a drain call finds it empty; the sweep does not
 advance it. While the sidecar runs, `fq` is removed only by a reconciliation
 (the 30-second sweep, or an activation or rollback that switches generation, a
 drain of a known generation, or GC) at least 10 seconds after one first found no
-generation needing it, for the packets it still holds. Only the fq the sidecar
-installed (handle `6e76:`) is ever removed, and the sidecar never replaces a
-root someone else installed. A sidecar that cannot read its state or load a
-generation it names for an operational reason, or that is configured with
-another `--iface` than the one the state records them for, refuses to start and
-leaves them for the next start. A sidecar with no strategy leaves the NIC alone.
+generation needing it, for the packets it still holds. The state does not
+record `fq`: its handle `6e76:` marks it as the sidecar's, so a sidecar removes
+an fq a previous one installed, only that fq is ever removed, and the sidecar
+never replaces a root someone else installed. A sidecar that cannot read its
+state or load a generation it names for an operational reason, or that is
+configured with another `--iface` than the one the state records the offloads
+for, refuses to start and leaves the offloads and `fq` for the next start. A sidecar with no strategy leaves the NIC alone.
 
 A generation that uses `sleep` sets each delayed packet's delivery time, which
 only the `fq` qdisc honours. While one is serving, the sidecar installs `fq` as
@@ -205,8 +207,8 @@ overlay agent prepares and activates an artifact through v1.
 The systemd unit creates `/var/lib/geneva-server` for the default
 `--adapter-state-file`; authoritative production rejects an empty path. This
 0600 file holds the DNA, phase, identity, and exact adapter protocol, schema,
-and required runtime metadata of every live generation, plus the offload,
-`gso_max_segs` and qdisc changes the sidecar owns. Restart recompiles every
+and required runtime metadata of every live generation, plus the offload
+and `gso_max_segs` changes the sidecar owns. Restart recompiles every
 generation from it and validates each artifact against the installed
 descriptor before restoring the active one. Incompatible or corrupt state, or
 a strategy the verifier now rejects, is durably renamed to a quarantine file: the sidecar starts with no generations,
