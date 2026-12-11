@@ -1350,7 +1350,9 @@ func TestStartRereadsTheRoot(t *testing.T) {
 		t.Fatal("start trusted a root that no longer honours delivery times")
 	}
 
-	// Our fq at the first read; the second fails.
+	// Our fq at the first read; the second fails. The NIC came back with
+	// its offloads on, so the start applies them again first.
+	h.host.offloadsOff = false
 	h.host.onRead = func() {
 		h.host.stateErr = errors.New("list qdiscs: no buffer space available")
 		h.host.onRead = nil
@@ -1365,7 +1367,7 @@ func TestStartRereadsTheRoot(t *testing.T) {
 	}
 	h.host.stateErr = nil
 	if !h.host.offloadsOff {
-		t.Fatal("offloads not disabled before the failed start")
+		t.Fatal("the failed start did not apply the recorded offloads")
 	}
 	if err := h.c.Close(ctx); err != nil {
 		t.Fatal(err)

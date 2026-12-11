@@ -448,8 +448,8 @@ func TestDatapathSleep(t *testing.T) {
 	}
 }
 
-// TestDatapathFlowTableResize pins that a start with another table size,
-// or another key or entry size, replaces the pinned table with its own.
+// TestDatapathFlowTableResize pins that a start whose pinned table differs
+// from its own (size, key or entry size, map type, flags) replaces it.
 func TestDatapathFlowTableResize(t *testing.T) {
 	r := newRig(t)
 	d := r.open(Config{FlowTableSize: 1024})
@@ -532,6 +532,8 @@ func TestDatapathFlowTableResize(t *testing.T) {
 	for name, mutate := range map[string]func(*ebpf.MapSpec){
 		"key size":   func(s *ebpf.MapSpec) { s.KeySize += 4 },
 		"entry size": func(s *ebpf.MapSpec) { s.ValueSize += 8 },
+		"map type":   func(s *ebpf.MapSpec) { s.Type = ebpf.Hash },
+		"flags":      func(s *ebpf.MapSpec) { s.Flags |= unix.BPF_F_NO_COMMON_LRU },
 	} {
 		old := want.Copy()
 		old.Pinning = ebpf.PinNone
@@ -553,8 +555,19 @@ func TestDatapathFlowTableResize(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.KeySize != want.KeySize || info.ValueSize != want.ValueSize {
-			t.Fatalf("%s: flow table key %d value %d, want %d %d", name, info.KeySize, info.ValueSize, want.KeySize, want.ValueSize)
+		pinned, err := ebpf.LoadPinnedMap(path, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		pi, err := pinned.Info()
+		_ = pinned.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := info.ID()
+		pid, _ := pi.ID()
+		if pi.Type != want.Type || pi.Flags != want.Flags || pi.KeySize != want.KeySize || pi.ValueSize != want.ValueSize || pid != id {
+			t.Fatalf("%s: pinned table %+v (id %d), want %+v as the datapath's (id %d)", name, pi, pid, want, id)
 		}
 		if err := d.Close(false); err != nil {
 			t.Fatal(err)
