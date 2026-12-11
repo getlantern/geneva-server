@@ -26,12 +26,13 @@ func (m *memDatapath) Load(id uint32, _ *strategy.Strategy) error {
 	m.loaded[id] = true
 	return nil
 }
-func (m *memDatapath) Remove(id uint32) error                         { delete(m.loaded, id); return nil }
-func (m *memDatapath) SetActive(id uint32) error                      { m.active = id; return nil }
-func (*memDatapath) Delays(uint32) bool                               { return false }
-func (m *memDatapath) Unload(id uint32) error                         { delete(m.loaded, id); return nil }
-func (*memDatapath) FlowCounts(time.Duration) (map[uint32]int, error) { return map[uint32]int{}, nil }
-func (*memDatapath) Retained() (map[uint32]int, error)                { return map[uint32]int{}, nil }
+func (m *memDatapath) Remove(id uint32) error    { delete(m.loaded, id); return nil }
+func (m *memDatapath) SetActive(id uint32) error { m.active = id; return nil }
+func (*memDatapath) Delays(uint32) bool          { return false }
+func (m *memDatapath) Unload(id uint32) error    { delete(m.loaded, id); return nil }
+func (*memDatapath) FlowStats(time.Duration) (map[uint32]int, map[uint32]int, error) {
+	return map[uint32]int{}, map[uint32]int{}, nil
+}
 func (*memDatapath) Counters(uint32) (bpfdp.Counters, bool, error) {
 	return bpfdp.Counters{}, true, nil
 }
@@ -56,7 +57,8 @@ func newTestController(t *testing.T, stateFile string) *steering.Controller {
 	cfg.CaptureOffloads = func(context.Context, string, string) (*netdev.Original, error) {
 		return &netdev.Original{Interface: "eth0"}, nil
 	}
-	cfg.FQState = func(string) (bool, bool, error) { return false, false, nil }
+	cfg.InstallFQ = func(string) (bool, error) { return false, nil }
+	cfg.RestoreFQ = func(string) error { return nil }
 	c := steering.New(cfg, nil)
 	if err := c.Start(context.Background()); err != nil {
 		t.Fatal(err)

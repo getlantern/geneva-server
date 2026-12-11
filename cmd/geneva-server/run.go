@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/getlantern/geneva-server/internal/adapter"
-	"github.com/getlantern/geneva-server/internal/bpfc"
 	"github.com/getlantern/geneva-server/internal/bpfdp"
 	"github.com/getlantern/geneva-server/internal/canary"
 	"github.com/getlantern/geneva-server/internal/censor"
@@ -29,9 +28,6 @@ func (s slogLogger) Infof(f string, a ...any)  { s.l.Info(fmt.Sprintf(f, a...)) 
 func (s slogLogger) Errorf(f string, a ...any) { s.l.Error(fmt.Sprintf(f, a...)) }
 
 const (
-	// censorReadInterval bounds how often the censor counters are read; it
-	// only has to be short enough that two /healthz calls differ.
-	censorReadInterval = 2 * time.Second
 	// sweepInterval is how often ended flows leave the flow table.
 	sweepInterval = 30 * time.Second
 )
@@ -116,17 +112,7 @@ func runServer(o *runCmd) (runResult error) {
 		}
 	}()
 
-	censorSrc := censor.NewKernelSource(func(context.Context) (map[string]uint64, error) {
-		counts, err := dp.CensorCounts()
-		if err != nil {
-			return nil, err
-		}
-		out := make(map[string]uint64, len(counts))
-		for e := censor.Event(0); int(e) < bpfc.NumCensorEvents; e++ {
-			out[e.String()] = counts[e]
-		}
-		return out, nil
-	}, censorReadInterval)
+	censorSrc := censor.NewKernelSource(dp.CensorCounts)
 
 	verdicts := func() telemetry.Verdicts {
 		c, err := dp.Total()
@@ -262,15 +248,13 @@ func runtimeExitError(runErr error, fatalCause <-chan error, serveErr <-chan err
 // package build version: artifacts pin it exactly.
 func steeringConfig(o *runCmd, dp steering.Datapath, fatal func(error)) steering.Config {
 	return steering.Config{
-		Iface:                     o.Iface,
-		EthtoolPath:               o.EthtoolPath,
-		StateFile:                 o.AdapterStateFile,
-		Datapath:                  dp,
-		DrainIdleTimeout:          o.DrainIdleTimeout,
-		MaxGenerations:            o.MaxGenerations,
-		MaxScopedGenerations:      o.MaxScopedGenerations,
-		MaxEveryPacketGenerations: o.MaxEveryPacketGenerations,
-		RuntimeVersion:            adapter.RuntimeVersionGeneva,
-		Fatal:                     fatal,
+		Iface:            o.Iface,
+		EthtoolPath:      o.EthtoolPath,
+		StateFile:        o.AdapterStateFile,
+		Datapath:         dp,
+		DrainIdleTimeout: o.DrainIdleTimeout,
+		MaxGenerations:   o.MaxGenerations,
+		RuntimeVersion:   adapter.RuntimeVersionGeneva,
+		Fatal:            fatal,
 	}
 }

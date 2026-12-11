@@ -213,11 +213,7 @@ The lifecycle status exposes only the canonical artifact digest: bare lowercase
 64-character SHA-256 hex. Raw DNA is retained only in the mode-0600 reconstruction file; it is never added to lifecycle status, logs, or
 telemetry. The default
 live-generation budget is three (`--max-generations`); preparation refuses a
-fourth until one is drained and collected. The independently configurable
-`--max-scoped-generations` (default three) and
-`--max-every-packet-generations` (default two) admission budgets reflect their
-very different packet-processing costs; the operator-only steering snapshot in
-`/healthz` reports each private generation's `resource_class`.
+fourth until one is drained and collected.
 
 ## Metrics
 

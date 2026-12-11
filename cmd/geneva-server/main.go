@@ -31,21 +31,19 @@ var (
 
 // runCmd holds the flags for the run subcommand.
 type runCmd struct {
-	Mode                      string        `arg:"--mode" default:"prod" help:"operating mode: prod or eval"`
-	Port                      uint16        `arg:"--port,required" help:"proxy TCP port strategies apply to"`
-	Iface                     string        `arg:"--iface,required" help:"interface the proxy's traffic uses; the datapath attaches here and owns its NIC offloads"`
-	BPFFSDir                  string        `arg:"--bpffs-dir" default:"/sys/fs/bpf/geneva-server" help:"directory on a bpffs mount where the flow table is pinned, so connections keep their generation across restarts"`
-	FlowTableSize             uint32        `arg:"--flow-table-size" default:"262144" help:"connections the flow table tracks; a connection evicted from a full table passes unprocessed"`
-	ControlAddr               string        `arg:"--control-addr" default:"127.0.0.1:8092" help:"address for the control/health HTTP surface"`
-	Market                    string        `arg:"--market" default:"unknown" help:"market label for the eval-mode canary pool"`
-	CanaryCapacity            int           `arg:"--canary-capacity" default:"64" help:"distinct values captured per field in eval mode"`
-	EthtoolPath               string        `arg:"--ethtool" default:"ethtool" help:"path to the ethtool binary"`
-	PprofAddr                 string        `arg:"--pprof-addr" help:"debug only: serve net/http/pprof on this address; never enable on a box carrying client traffic"`
-	AdapterStateFile          string        `arg:"--adapter-state-file" default:"/var/lib/geneva-server/adapter-state.json" help:"durable local state for reconstructing generations after restart"`
-	MaxGenerations            int           `arg:"--max-generations" default:"3" help:"maximum prepared/live generations"`
-	MaxScopedGenerations      int           `arg:"--max-scoped-generations" help:"maximum handshake-scoped generations within the total generation budget (default: min(3, total))"`
-	MaxEveryPacketGenerations int           `arg:"--max-every-packet-generations" help:"maximum every-packet generations within the total generation budget (default: min(2, total))"`
-	DrainIdleTimeout          time.Duration `arg:"--drain-idle-timeout" default:"5m" help:"a connection idle this long no longer holds its generation's drain open (0 disables); flows killed on the path without a FIN otherwise hold it for days"`
+	Mode             string        `arg:"--mode" default:"prod" help:"operating mode: prod or eval"`
+	Port             uint16        `arg:"--port,required" help:"proxy TCP port strategies apply to"`
+	Iface            string        `arg:"--iface,required" help:"interface the proxy's traffic uses; the datapath attaches here and owns its NIC offloads"`
+	BPFFSDir         string        `arg:"--bpffs-dir" default:"/sys/fs/bpf/geneva-server" help:"directory on a bpffs mount where the flow table is pinned, so connections keep their generation across restarts"`
+	FlowTableSize    uint32        `arg:"--flow-table-size" default:"262144" help:"connections the flow table tracks; a connection evicted from a full table passes unprocessed"`
+	ControlAddr      string        `arg:"--control-addr" default:"127.0.0.1:8092" help:"address for the control/health HTTP surface"`
+	Market           string        `arg:"--market" default:"unknown" help:"market label for the eval-mode canary pool"`
+	CanaryCapacity   int           `arg:"--canary-capacity" default:"64" help:"distinct values captured per field in eval mode"`
+	EthtoolPath      string        `arg:"--ethtool" default:"ethtool" help:"path to the ethtool binary"`
+	PprofAddr        string        `arg:"--pprof-addr" help:"debug only: serve net/http/pprof on this address; never enable on a box carrying client traffic"`
+	AdapterStateFile string        `arg:"--adapter-state-file" default:"/var/lib/geneva-server/adapter-state.json" help:"durable local state for reconstructing generations after restart"`
+	MaxGenerations   int           `arg:"--max-generations" default:"3" help:"maximum prepared/live generations"`
+	DrainIdleTimeout time.Duration `arg:"--drain-idle-timeout" default:"5m" help:"a connection idle this long no longer holds its generation's drain open (0 disables); flows killed on the path without a FIN otherwise hold it for days"`
 }
 
 // validateCmd holds the flags for the validate subcommand.
@@ -136,18 +134,6 @@ func (o *runCmd) validate() error {
 	}
 	if o.MaxGenerations < 1 || o.MaxGenerations > int(adapter.MaxLiveGenerationBudget) {
 		return fmt.Errorf("--max-generations must be between 1 and %d", adapter.MaxLiveGenerationBudget)
-	}
-	if o.MaxScopedGenerations == 0 {
-		o.MaxScopedGenerations = min(3, o.MaxGenerations)
-	}
-	if o.MaxScopedGenerations < 1 || o.MaxScopedGenerations > o.MaxGenerations {
-		return fmt.Errorf("--max-scoped-generations must be between 1 and --max-generations")
-	}
-	if o.MaxEveryPacketGenerations == 0 {
-		o.MaxEveryPacketGenerations = min(2, o.MaxGenerations)
-	}
-	if o.MaxEveryPacketGenerations < 1 || o.MaxEveryPacketGenerations > o.MaxGenerations {
-		return fmt.Errorf("--max-every-packet-generations must be between 1 and --max-generations")
 	}
 	if o.DrainIdleTimeout < 0 {
 		return errors.New("--drain-idle-timeout must not be negative")

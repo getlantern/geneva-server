@@ -1,17 +1,16 @@
+// Package steering owns the adapter v1 lifecycle: generations, their durable
+// state, NIC offloads / fq qdisc reconciliation, and which generation new
+// connections get on the eBPF datapath.
 package steering
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -51,11 +50,9 @@ type Datapath interface {
 	SetActive(id uint32) error
 	// Delays reports whether generation id holds outbound packets back.
 	Delays(id uint32) bool
-	// FlowCounts counts each generation's live flows.
-	FlowCounts(idleAfter time.Duration) (map[uint32]int, error)
-	// Retained counts each generation's flow table entries, ended ones
-	// included.
-	Retained() (map[uint32]int, error)
+	// FlowStats counts each generation's live flows and total retained entries
+	// in a single scan of the flow table.
+	FlowStats(idleAfter time.Duration) (live, retained map[uint32]int, err error)
 	// Counters reads generation id's packet counters.
 	Counters(id uint32) (bpfdp.Counters, bool, error)
 	// Total sums the counters of every generation ever loaded.
@@ -77,10 +74,8 @@ type Config struct {
 	Datapath    Datapath
 	// DrainIdleTimeout stops a connection silent this long from holding
 	// its generation's drain open; 0 disables it.
-	DrainIdleTimeout          time.Duration
-	MaxGenerations            int
-	MaxScopedGenerations      int
-	MaxEveryPacketGenerations int
+	DrainIdleTimeout time.Duration
+	MaxGenerations   int
 	// RuntimeVersion is the engine compatibility version the descriptor
 	// advertises and artifacts must require. It defaults to
 	// adapter.RuntimeVersionGeneva and is never the package build version.
@@ -90,37 +85,28 @@ type Config struct {
 	CaptureOffloads func(context.Context, string, string) (*netdev.Original, error)
 	DisableOffloads func(context.Context, string, *netdev.Original) error
 	RestoreOffloads func(context.Context, string, *netdev.Original) error
-	// FQState, InstallFQ and RestoreFQ manage the fq root qdisc a
-	// generation that sleeps needs. FQState reports whether the root
-	// honours delivery times and whether it is the fq InstallFQ installs.
-	FQState func(iface string) (honours, ours bool, err error)
-	// InstallFQ reports whether the root is then the fq it installs; false
-	// when someone else's root that honours delivery times appeared in the
-	// meantime.
-	InstallFQ func(iface string) (bool, error)
-	// RestoreFQ removes the root only when it is the fq InstallFQ
-	// installs.
-	RestoreFQ func(iface string) error
-	// Now is the clock; it defaults to time.Now.
-	Now func() time.Time
+	InstallFQ       func(iface string) (bool, error)
+	RestoreFQ       func(iface string) error
+	Now             func() time.Time
 	// Fatal is called when durable state can no longer be written.
 	Fatal func(error)
 }
 
 const (
-	defaultMaxGenerations            = 3
-	defaultMaxScopedGenerations      = 3
-	defaultMaxEveryPacketGenerations = 2
-	maxGenerationArtifact            = 256 << 10
-	persistedStateVersion            = 3
+	defaultMaxGenerations = 3
+	maxGenerationArtifact = 256 << 10
 )
+
+type operationalError struct{ err error }
+
+func (e *operationalError) Error() string { return e.err.Error() }
+func (e *operationalError) Unwrap() error { return e.err }
 
 type stateCompatibilityError struct{ cause error }
 
 func (e *stateCompatibilityError) Error() string {
 	return fmt.Sprintf("persisted artifact compatibility check failed: %v", e.cause)
 }
-
 func (e *stateCompatibilityError) Unwrap() error { return e.cause }
 
 type Phase string
@@ -139,21 +125,17 @@ type generationState struct {
 	Phase    Phase                    `json:"phase"`
 	Identity adapter.Identity         `json:"identity"`
 	Metadata adapter.ArtifactMetadata `json:"artifact_metadata"`
-	Scope    Scope                    `json:"-"`
+	Idle     bool                     `json:"-"`
 	// Lineage names this load of the generation; its counters start at
 	// zero with each load.
 	Lineage string `json:"-"`
 }
 
 type GenerationStatus struct {
-	ID            uint32           `json:"generation"`
-	Digest        string           `json:"digest"`
-	Phase         Phase            `json:"phase"`
-	Connections   int              `json:"connections"`
-	Outbound      string           `json:"outbound"`
-	Inbound       string           `json:"inbound"`
-	ResourceClass string           `json:"resource_class"`
-	Identity      adapter.Identity `json:"identity"`
+	ID       uint32           `json:"generation"`
+	Digest   string           `json:"digest"`
+	Phase    Phase            `json:"phase"`
+	Identity adapter.Identity `json:"identity"`
 }
 
 type State struct {
@@ -162,49 +144,28 @@ type State struct {
 	ActiveNew        uint32             `json:"active_new_generation,omitempty"`
 	Previous         uint32             `json:"previous_generation,omitempty"`
 	OffloadsDisabled bool               `json:"offloads_disabled"`
-	FQInstalled      bool               `json:"fq_installed"`
 	Unsafe           bool               `json:"unsafe"`
 	IntegrityFailure string             `json:"integrity_failure,omitempty"`
 	Generations      []GenerationStatus `json:"generations"`
 }
 
-type persistedState struct {
-	Version     int               `json:"version"`
-	ActiveNew   uint32            `json:"active_new_generation,omitempty"`
-	Previous    uint32            `json:"previous_generation,omitempty"`
-	Unsafe      bool              `json:"unsafe"`
-	Failure     string            `json:"integrity_failure,omitempty"`
-	Offloads    *netdev.Original  `json:"offload_original,omitempty"`
-	Generations []generationState `json:"generations"`
-}
-
 // Controller owns the generations, their durable state, the datapath's
 // active generation, and the NIC offloads and qdisc the datapath needs.
 type Controller struct {
-	cfg         Config
-	dp          Datapath
-	log         Logger
+	cfg   Config
+	dp    Datapath
+	log   Logger
+	store stateStore
+	host  hostSettings
+
 	mu          sync.Mutex
 	generations map[uint32]*generationState
 	activeNew   uint32
 	previous    uint32
 	// unsafe is set when durable state had to be quarantined; the adapter
 	// stays reachable and is healthy again after a successful activation.
-	unsafe   bool
-	failure  string
-	offloads *netdev.Original
-	// fq is whether the root qdisc is the fq InstallFQ installs, by its
-	// handle, whichever process installed it. Start and every
-	// reconciliation that needs fq read it from the kernel.
-	fq bool
-	// hostSteering and hostDelays are whether, at the last host
-	// reconciliation, a generation that acts on packets, or one that
-	// delays them, could still receive them.
-	hostSteering bool
-	hostDelays   bool
-	// fqUnneededSince is when reconciliation first found fq owned and no
-	// generation that delays; zero while one does.
-	fqUnneededSince time.Time
+	unsafe  bool
+	failure string
 	// closed fences lifecycle mutations once shutdown restored the host.
 	closed bool
 	// started is set once Start completed.
@@ -229,95 +190,90 @@ func New(cfg Config, log Logger) *Controller {
 	if cfg.MaxGenerations > int(adapter.MaxLiveGenerationBudget) {
 		cfg.MaxGenerations = int(adapter.MaxLiveGenerationBudget)
 	}
-	if cfg.MaxScopedGenerations == 0 {
-		cfg.MaxScopedGenerations = min(defaultMaxScopedGenerations, cfg.MaxGenerations)
-	}
-	if cfg.MaxEveryPacketGenerations == 0 {
-		cfg.MaxEveryPacketGenerations = min(defaultMaxEveryPacketGenerations, cfg.MaxGenerations)
-	}
 	if cfg.RuntimeVersion == "" {
 		cfg.RuntimeVersion = adapter.RuntimeVersionGeneva
 	}
-	if cfg.CaptureOffloads == nil {
-		cfg.CaptureOffloads = netdev.Capture
+	captureOffloads := cfg.CaptureOffloads
+	if captureOffloads == nil {
+		captureOffloads = netdev.Capture
 	}
-	if cfg.DisableOffloads == nil {
-		cfg.DisableOffloads = func(ctx context.Context, path string, original *netdev.Original) error {
+	disableOffloads := cfg.DisableOffloads
+	if disableOffloads == nil {
+		disableOffloads = func(ctx context.Context, path string, original *netdev.Original) error {
 			return original.Disable(ctx, path)
 		}
 	}
-	if cfg.RestoreOffloads == nil {
-		cfg.RestoreOffloads = func(ctx context.Context, path string, original *netdev.Original) error {
+	restoreOffloads := cfg.RestoreOffloads
+	if restoreOffloads == nil {
+		restoreOffloads = func(ctx context.Context, path string, original *netdev.Original) error {
 			return original.Restore(ctx, path)
 		}
 	}
-	if cfg.FQState == nil {
-		cfg.FQState = bpfdp.FQState
+	installFQ := cfg.InstallFQ
+	if installFQ == nil {
+		installFQ = bpfdp.InstallFQ
 	}
-	if cfg.InstallFQ == nil {
-		cfg.InstallFQ = bpfdp.InstallFQ
+	restoreFQ := cfg.RestoreFQ
+	if restoreFQ == nil {
+		restoreFQ = bpfdp.RestoreFQ
 	}
-	if cfg.RestoreFQ == nil {
-		cfg.RestoreFQ = bpfdp.RestoreFQ
-	}
-	if cfg.Now == nil {
-		cfg.Now = time.Now
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
 	}
 	var raw [8]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		panic(fmt.Sprintf("steering: reading random epoch: %v", err))
 	}
 	return &Controller{
-		cfg: cfg, dp: cfg.Datapath, log: log,
+		cfg: cfg,
+		dp:  cfg.Datapath,
+		log: log,
+		store: stateStore{
+			path:     cfg.StateFile,
+			maxGens:  cfg.MaxGenerations,
+			syncFile: cfg.SyncFile,
+			syncDir:  cfg.SyncDirectory,
+		},
+		host: hostSettings{
+			iface:           cfg.Iface,
+			ethtoolPath:     cfg.EthtoolPath,
+			log:             log,
+			now:             now,
+			captureOffloads: captureOffloads,
+			disableOffloads: disableOffloads,
+			restoreOffloads: restoreOffloads,
+			installFQ:       installFQ,
+			restoreFQ:       restoreFQ,
+		},
 		generations: make(map[uint32]*generationState),
 		epoch:       hex.EncodeToString(raw[:]),
 	}
 }
 
-// Start reloads every generation from durable state, restores the active
-// generation, and attaches the datapath. State that is invalid, or names a
-// strategy the datapath rejects, is quarantined: the adapter starts with no
-// generations, reachable but unhealthy until an activation succeeds. A
-// failure of Start's first read of the root qdisc, an operational failure
-// to read the state or load a generation it names (memory, permissions),
-// or a configured interface other than the one its recorded offloads
-// belong to, changes nothing: the state file, the pinned flows, the
-// offloads and the fq root stay as they are for a later start, and Close
-// leaves them too. A failure to apply the host settings later in Start is
-// not one of these: Close restores the offloads, and leaves fq.
+// Start reloads every generation from durable state, sweeps orphaned flows,
+// reconciles host settings, restores the active generation, and attaches the
+// datapath. Invalid or incompatible durable state is quarantined so the
+// adapter stays reachable for remediation; operational failures (read/load
+// errors or interface mismatch) leave state and host settings untouched.
 func (c *Controller) Start(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// An fq a previous process installed is this one's to remove once
-	// nothing sleeps. A failure to read it is operational: nothing has
-	// changed yet, and Close changes nothing either.
-	if c.cfg.Iface != "" {
-		_, mine, err := c.cfg.FQState(c.cfg.Iface)
-		if err != nil {
-			c.closed = true
-			return fmt.Errorf("read qdisc of %s: %w", c.cfg.Iface, err)
-		}
-		c.fq = mine
-	}
 	if err := c.loadLocked(); err != nil {
 		var oe *operationalError
 		if errors.As(err, &oe) {
-			// The offloads the state records, and the fq root, belong
-			// to the generations this process could not load.
-			c.offloads, c.closed = nil, true
+			c.host.offloads = nil
+			c.closed = true
 			return fmt.Errorf("load adapter state: %w", err)
 		}
-		quarantined, quarantineErr := c.quarantineStateLocked()
-		if quarantineErr != nil {
-			return errors.Join(fmt.Errorf("load adapter state: %w", err), fmt.Errorf("quarantine adapter state: %w", quarantineErr))
+		quarantined, qErr := c.store.quarantine()
+		if qErr != nil {
+			return errors.Join(fmt.Errorf("load adapter state: %w", err), fmt.Errorf("quarantine adapter state: %w", qErr))
 		}
 		c.unsafe, c.activeNew, c.previous = true, 0, 0
 		c.failure = fmt.Sprintf("adapter state quarantined at %s: %v", quarantined, err)
 		c.log.Errorf("%s", c.failure)
 	}
-	// Flows pinned by a previous process for generations this one did not
-	// reload would otherwise be claimed by a later generation reusing the
-	// ID.
 	if n, err := c.dp.Sweep(); err != nil {
 		return fmt.Errorf("sweep flow table: %w", err)
 	} else if n > 0 {
@@ -326,7 +282,8 @@ func (c *Controller) Start(ctx context.Context) error {
 	if err := c.persistLocked(); err != nil {
 		return err
 	}
-	if err := c.reconcileHostLocked(ctx); err != nil {
+	_, retained, retErr := c.dp.FlowStats(0)
+	if err := c.reconcileHostLocked(ctx, retained, retErr); err != nil {
 		return err
 	}
 	if err := c.dp.SetActive(c.activeNew); err != nil {
@@ -342,25 +299,13 @@ func (c *Controller) Start(ctx context.Context) error {
 	return nil
 }
 
-// Close restores the NIC offloads the controller changed, removes the fq
-// root it or a previous process installed, and refuses lifecycle changes
-// from then on. The caller detaches the datapath first. After a Start
-// whose first read of the root qdisc failed, or that failed for an
-// operational reason loading the state, it does nothing. After any other
-// failed Start it tries to restore the offloads and leaves fq: the packets
-// in it may be a previous process's, and the next start removes it once
-// nothing sleeps.
+// Close restores owned NIC offloads, removes our fq qdisc if Start completed,
+// and fences further lifecycle mutations.
 func (c *Controller) Close(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// A request still queued on the lock must not change the host after
-	// it is restored.
 	c.closed = true
-	var fqErr error
-	if c.started {
-		fqErr = c.restoreFQLocked()
-	}
-	return errors.Join(fqErr, c.restoreOffloads(ctx))
+	return c.host.close(ctx, c.started, c.persistLocked)
 }
 
 func (c *Controller) Descriptor() adapter.Descriptor {
@@ -388,8 +333,10 @@ func validateIdentity(identity adapter.Identity, artifactDigest string) error {
 	return nil
 }
 
-// checkArtifact validates an artifact against the descriptor and compiles
-// its strategy.
+func isIdle(s *strategy.Strategy) bool {
+	return s == nil || (len(s.Outbound) == 0 && len(s.Inbound) == 0)
+}
+
 func (c *Controller) checkArtifact(artifact adapter.Artifact) (*strategy.Strategy, error) {
 	if err := artifact.ValidateFor(c.Descriptor()); err != nil {
 		return nil, fmt.Errorf("%w: artifact compatibility: %v", engine.ErrInvalidStrategy, err)
@@ -404,8 +351,6 @@ func (c *Controller) checkArtifact(artifact adapter.Artifact) (*strategy.Strateg
 	return engine.Validate(string(dna))
 }
 
-// loadGenerationLocked loads an artifact into the datapath as generation
-// id and records it as prepared.
 func (c *Controller) loadGenerationLocked(id uint32, artifact adapter.Artifact, s *strategy.Strategy) error {
 	if err := c.dp.Load(id, s); err != nil {
 		if errors.Is(err, bpfdp.ErrRejected) {
@@ -418,14 +363,12 @@ func (c *Controller) loadGenerationLocked(id uint32, artifact adapter.Artifact, 
 	c.generations[id] = &generationState{
 		ID: id, DNA: dna, Digest: adapter.Digest([]byte(dna)),
 		Identity: artifact.Identity(), Metadata: artifact.Metadata(),
-		Phase: PhasePrepared, Scope: Of(s),
+		Phase: PhasePrepared, Idle: isIdle(s),
 		Lineage: fmt.Sprintf("%s-%d", c.epoch, c.loads),
 	}
 	return nil
 }
 
-// unloadLocked undoes loadGenerationLocked. Flows pinned by a previous
-// process for the generation stay, for a later start to resume.
 func (c *Controller) unloadLocked(id uint32) {
 	delete(c.generations, id)
 	if err := c.dp.Unload(id); err != nil {
@@ -434,8 +377,7 @@ func (c *Controller) unloadLocked(id uint32) {
 }
 
 // Prepare loads an artifact as a new generation, verified by the kernel,
-// without assigning it any connection. The numeric generation is a private
-// durable mapping owned here.
+// without assigning it any connection.
 func (c *Controller) Prepare(ctx context.Context, artifact adapter.Artifact) error {
 	s, err := c.checkArtifact(artifact)
 	if err != nil {
@@ -450,8 +392,6 @@ func (c *Controller) Prepare(ctx context.Context, artifact adapter.Artifact) err
 	return err
 }
 
-// prepareLocked returns the generation an artifact is prepared as,
-// preparing it when absent.
 func (c *Controller) prepareLocked(artifact adapter.Artifact, s *strategy.Strategy) (uint32, error) {
 	if id, gen, err := c.generationForIdentityLocked(artifact.Identity()); err != nil {
 		return 0, err
@@ -470,10 +410,6 @@ func (c *Controller) prepareLocked(artifact adapter.Artifact, s *strategy.Strate
 	}
 	if err := c.loadGenerationLocked(id, artifact, s); err != nil {
 		return 0, err
-	}
-	if err := c.validateResourceBudgetsLocked(); err != nil {
-		c.unloadLocked(id)
-		return 0, fmt.Errorf("%w: %v", adapter.ErrLifecycleConflict, err)
 	}
 	if err := c.persistLocked(); err != nil {
 		c.unloadLocked(id)
@@ -505,6 +441,7 @@ func (c *Controller) ActivateForNewConnections(ctx context.Context, artifact ada
 	if err := artifact.ValidateFor(c.Descriptor()); err != nil {
 		return fmt.Errorf("%w: %v", engine.ErrInvalidStrategy, err)
 	}
+	_, retained, retErr := c.dp.FlowStats(0)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.mutableLocked(ctx); err != nil {
@@ -517,7 +454,7 @@ func (c *Controller) ActivateForNewConnections(ctx context.Context, artifact ada
 	if gen == nil || gen.DNA != string(artifact.Payload()) || gen.Metadata != artifact.Metadata() {
 		return fmt.Errorf("%w: artifact has not been prepared", adapter.ErrLifecycleConflict)
 	}
-	return c.activateLocked(ctx, id)
+	return c.activateLocked(ctx, id, retained, retErr)
 }
 
 func (c *Controller) DeactivateForNewConnections(ctx context.Context, identity adapter.ArtifactIdentity) error {
@@ -536,12 +473,13 @@ func (c *Controller) DeactivateForNewConnections(ctx context.Context, identity a
 }
 
 // Rollback makes a previous-known-good artifact active again, preparing
-// it anew when it was garbage-collected. It is stable on retry.
+// it anew when it was garbage-collected.
 func (c *Controller) Rollback(ctx context.Context, artifact adapter.Artifact) error {
 	s, err := c.checkArtifact(artifact)
 	if err != nil {
 		return err
 	}
+	_, retained, retErr := c.dp.FlowStats(0)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.mutableLocked(ctx); err != nil {
@@ -551,7 +489,7 @@ func (c *Controller) Rollback(ctx context.Context, artifact adapter.Artifact) er
 	if err != nil {
 		return err
 	}
-	return c.activateLocked(ctx, id)
+	return c.activateLocked(ctx, id, retained, retErr)
 }
 
 func (c *Controller) mutableLocked(ctx context.Context) error {
@@ -603,21 +541,17 @@ func (c *Controller) restoreLocked(s savedLifecycle) {
 	}
 }
 
-// failLocked undoes a lifecycle transition that did not reach the kernel.
-func (c *Controller) failLocked(ctx context.Context, saved savedLifecycle, cause error) error {
+func (c *Controller) failLocked(ctx context.Context, saved savedLifecycle, retained map[uint32]int, retErr error, cause error) error {
 	c.restoreLocked(saved)
-	return errors.Join(cause, c.persistLocked(), c.reconcileHostLocked(ctx))
+	return errors.Join(cause, c.persistLocked(), c.reconcileHostLocked(ctx, retained, retErr))
 }
 
-// activateLocked assigns new connections to generation id. Durable intent
-// comes first, then the host settings the generation needs, then the
-// single map update that switches new connections.
-func (c *Controller) activateLocked(ctx context.Context, id uint32) error {
+func (c *Controller) activateLocked(ctx context.Context, id uint32, retained map[uint32]int, retErr error) error {
 	target := c.generations[id]
 	if target == nil {
 		return fmt.Errorf("%w: generation %d is not prepared", adapter.ErrLifecycleConflict, id)
 	}
-	if target.Scope.Idle() {
+	if target.Idle {
 		return fmt.Errorf("%w: generation %d acts on no packet; use deactivate-for-new-connections", adapter.ErrLifecycleConflict, id)
 	}
 	if c.activeNew == id && !c.unsafe {
@@ -634,11 +568,11 @@ func (c *Controller) activateLocked(ctx context.Context, id uint32) error {
 		c.restoreLocked(saved)
 		return err
 	}
-	if err := c.reconcileHostLocked(ctx); err != nil {
-		return c.failLocked(ctx, saved, err)
+	if err := c.reconcileHostLocked(ctx, retained, retErr); err != nil {
+		return c.failLocked(ctx, saved, retained, retErr, err)
 	}
 	if err := c.dp.SetActive(id); err != nil {
-		return c.failLocked(ctx, saved, fmt.Errorf("activate generation %d: %w", id, err))
+		return c.failLocked(ctx, saved, retained, retErr, fmt.Errorf("activate generation %d: %w", id, err))
 	}
 	if old != 0 && old != id {
 		c.swaps++
@@ -659,7 +593,8 @@ func (c *Controller) deactivateLocked(ctx context.Context) error {
 		return err
 	}
 	if err := c.dp.SetActive(0); err != nil {
-		return c.failLocked(ctx, saved, fmt.Errorf("deactivate generation %d: %w", old, err))
+		c.restoreLocked(saved)
+		return errors.Join(fmt.Errorf("deactivate generation %d: %w", old, err), c.persistLocked())
 	}
 	c.log.Infof("new connections deactivated; generation %d draining", old)
 	return nil
@@ -667,6 +602,14 @@ func (c *Controller) deactivateLocked(ctx context.Context) error {
 
 // Drain counts a generation's live connections; at zero it is drained.
 func (c *Controller) Drain(ctx context.Context, identity adapter.ArtifactIdentity) (adapter.DrainResult, error) {
+	if err := ctx.Err(); err != nil {
+		return adapter.DrainResult{}, err
+	}
+	// Scan flows outside c.mu so /healthz and other RPCs never stall.
+	live, retained, err := c.dp.FlowStats(c.cfg.DrainIdleTimeout)
+	if err != nil {
+		return adapter.DrainResult{}, fmt.Errorf("count flows: %w", err)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.mutableLocked(ctx); err != nil {
@@ -682,11 +625,7 @@ func (c *Controller) Drain(ctx context.Context, identity adapter.ArtifactIdentit
 	if c.activeNew == id {
 		return adapter.DrainResult{}, fmt.Errorf("%w: generation %d still accepts new connections", adapter.ErrLifecycleConflict, id)
 	}
-	counts, err := c.dp.FlowCounts(c.cfg.DrainIdleTimeout)
-	if err != nil {
-		return adapter.DrainResult{}, fmt.Errorf("count flows: %w", err)
-	}
-	n := counts[id]
+	n := live[id]
 	phase := PhaseDraining
 	if n == 0 {
 		phase = PhaseDrained
@@ -699,43 +638,51 @@ func (c *Controller) Drain(ctx context.Context, identity adapter.ArtifactIdentit
 			return adapter.DrainResult{}, err
 		}
 	}
-	// A generation that drained with no flow left no longer needs the host
-	// settings.
-	if err := c.refreshHostLocked(ctx); err != nil {
+	if err := c.reconcileHostLocked(ctx, retained, nil); err != nil {
 		return adapter.DrainResult{}, err
 	}
 	return adapter.DrainResult{Complete: n == 0, RemainingConnections: uint64(n)}, nil
 }
 
-// Sweep deletes the flow table entries of ended connections and of
-// unloaded generations, and restores the host settings once no active or
-// draining generation needs them and no drained one has a flow left (fq
-// bpfc.MaxDelay after that).
+// Sweep deletes ended and orphaned flow table entries without holding c.mu
+// across the scan, then reconciles host settings.
 func (c *Controller) Sweep(ctx context.Context) (int, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	// After shutdown began the datapath may be closed.
 	if c.closed || ctx.Err() != nil {
+		c.mu.Unlock()
 		return 0, nil
 	}
+	c.mu.Unlock()
+
 	n, err := c.dp.Sweep()
 	if err != nil {
 		return n, fmt.Errorf("sweep flow table: %w", err)
 	}
+	_, retained, retErr := c.dp.FlowStats(0)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.mutableLocked(ctx) != nil {
 		return n, nil
 	}
-	return n, c.refreshHostLocked(ctx)
+	return n, c.reconcileHostLocked(ctx, retained, retErr)
 }
 
 // GarbageCollect unloads every generation that is neither active,
-// draining, nor kept. A generation is only unloaded with no live flows; an
-// idle connection it still holds passes unprocessed afterwards.
+// draining, nor kept.
 func (c *Controller) GarbageCollect(ctx context.Context, keep []adapter.ArtifactIdentity) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	keepSet := make(map[adapter.ArtifactIdentity]bool, len(keep))
 	for _, identity := range keep {
 		keepSet[identity] = true
 	}
+	live, retained, err := c.dp.FlowStats(c.cfg.DrainIdleTimeout)
+	if err != nil {
+		return fmt.Errorf("count flows: %w", err)
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.mutableLocked(ctx); err != nil {
@@ -749,17 +696,11 @@ func (c *Controller) GarbageCollect(ctx context.Context, keep []adapter.Artifact
 		ids = append(ids, id)
 	}
 	if len(ids) == 0 {
-		// An earlier collection may have removed the last generation and
-		// then failed to restore the host.
-		return c.reconcileHostLocked(ctx)
+		return c.reconcileHostLocked(ctx, retained, nil)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	counts, err := c.dp.FlowCounts(c.cfg.DrainIdleTimeout)
-	if err != nil {
-		return fmt.Errorf("count flows: %w", err)
-	}
 	for _, id := range ids {
-		if n := counts[id]; n != 0 {
+		if n := live[id]; n != 0 {
 			return fmt.Errorf("%w: generation %d still has %d connections", adapter.ErrLifecycleConflict, id, n)
 		}
 	}
@@ -768,6 +709,7 @@ func (c *Controller) GarbageCollect(ctx context.Context, keep []adapter.Artifact
 			return fmt.Errorf("unload generation %d: %w", id, err)
 		}
 		delete(c.generations, id)
+		delete(retained, id)
 		if c.previous == id {
 			c.previous = 0
 		}
@@ -775,7 +717,7 @@ func (c *Controller) GarbageCollect(ctx context.Context, keep []adapter.Artifact
 			return err
 		}
 	}
-	return c.reconcileHostLocked(ctx)
+	return c.reconcileHostLocked(ctx, retained, nil)
 }
 
 // State is the lifecycle view without flow counts, cheap enough for health
@@ -783,22 +725,16 @@ func (c *Controller) GarbageCollect(ctx context.Context, keep []adapter.Artifact
 func (c *Controller) State() State {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.stateLocked()
-}
-
-func (c *Controller) stateLocked() State {
 	out := State{
 		Version: persistedStateVersion, ActiveNew: c.activeNew, Previous: c.previous,
-		OffloadsDisabled: c.offloads != nil, FQInstalled: c.fq,
-		Unsafe: c.unsafe || c.persistFatal.Load(), IntegrityFailure: c.failure,
+		OffloadsDisabled: c.host.offloads != nil,
+		Unsafe:           c.unsafe || c.persistFatal.Load(), IntegrityFailure: c.failure,
 		Generations: make([]GenerationStatus, 0, len(c.generations)),
-		Steering:    c.dp.Attached() && (c.hasSteeringLocked() || c.hostSteering),
+		Steering:    c.dp.Attached() && (c.hasServingLocked() || c.host.steering),
 	}
 	for _, g := range c.generations {
 		out.Generations = append(out.Generations, GenerationStatus{
 			ID: g.ID, Digest: g.Digest, Identity: g.Identity, Phase: g.Phase,
-			Outbound: describe(g.Scope.Outbound), Inbound: describe(g.Scope.Inbound),
-			ResourceClass: resourceClass(g.Scope),
 		})
 	}
 	sort.Slice(out.Generations, func(i, j int) bool { return out.Generations[i].ID < out.Generations[j].ID })
@@ -808,19 +744,22 @@ func (c *Controller) stateLocked() State {
 // Status reports the lifecycle with the live connection count of every
 // draining generation and the activity of every serving one.
 func (c *Controller) Status(ctx context.Context) (adapter.Status, error) {
+	if err := ctx.Err(); err != nil {
+		return adapter.Status{}, err
+	}
+	live, retained, err := c.dp.FlowStats(c.cfg.DrainIdleTimeout)
+	if err != nil {
+		return adapter.Status{}, fmt.Errorf("count flows: %w", err)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return adapter.Status{}, err
 	}
-	counts, err := c.dp.FlowCounts(c.cfg.DrainIdleTimeout)
-	if err != nil {
-		return adapter.Status{}, fmt.Errorf("count flows: %w", err)
-	}
+	steering, _ := c.hostNeedsLocked(retained, nil)
 	out := adapter.Status{
 		Prepared: make([]adapter.ArtifactIdentity, 0, len(c.generations)),
-		Steering: &adapter.SteeringStatus{Port: c.dp.Port(),
-			Active: c.dp.Attached() && actsOnPackets(c.hostGenerationsLocked())},
+		Steering: &adapter.SteeringStatus{Port: c.dp.Port(), Active: c.dp.Attached() && steering},
 	}
 	for id, gen := range c.generations {
 		out.Prepared = append(out.Prepared, gen.Identity)
@@ -830,7 +769,7 @@ func (c *Controller) Status(ctx context.Context) (adapter.Status, error) {
 		}
 		if gen.Phase == PhaseDraining {
 			out.Draining = append(out.Draining, adapter.DrainGeneration{
-				Identity: gen.Identity, RemainingConnections: uint64(counts[id]),
+				Identity: gen.Identity, RemainingConnections: uint64(live[id]),
 			})
 		}
 		if gen.Phase != PhaseActive && gen.Phase != PhaseDraining {
@@ -891,272 +830,56 @@ func (c *Controller) Snapshot() engine.Snapshot {
 	return engine.SnapshotOf(total, swaps)
 }
 
-func (c *Controller) liveLocked() []*generationState {
-	live := make([]*generationState, 0, len(c.generations))
+func (c *Controller) hasServingLocked() bool {
 	for _, g := range c.generations {
-		if g.Phase == PhaseActive || g.Phase == PhaseDraining {
-			live = append(live, g)
-		}
-	}
-	sort.Slice(live, func(i, j int) bool { return live[i].ID < live[j].ID })
-	return live
-}
-
-// hasSteeringLocked reports whether a serving generation acts on any
-// packet.
-func (c *Controller) hasSteeringLocked() bool {
-	return actsOnPackets(c.liveLocked())
-}
-
-func actsOnPackets(gens []*generationState) bool {
-	for _, g := range gens {
-		if !g.Scope.Idle() {
+		if (g.Phase == PhaseActive || g.Phase == PhaseDraining) && !g.Idle {
 			return true
 		}
 	}
 	return false
 }
 
-// hostGenerationsLocked is every generation that can still receive
-// packets: the serving ones, and drained ones with any entry left in the
-// flow table, an idle connection or one that ended and is not swept yet,
-// whose packets would still run their programs. When the flow table cannot
-// be read, every loaded generation counts.
-func (c *Controller) hostGenerationsLocked() []*generationState {
-	counts, err := c.dp.Retained()
-	out := make([]*generationState, 0, len(c.generations))
+// hostNeedsLocked reports whether any generation that can still receive
+// packets acts on them (needs offloads disabled) or delays them (needs fq).
+func (c *Controller) hostNeedsLocked(retained map[uint32]int, retErr error) (steering, delays bool) {
 	for id, g := range c.generations {
-		if g.Phase == PhaseActive || g.Phase == PhaseDraining || err != nil || counts[id] > 0 {
-			out = append(out, g)
+		if g.Phase != PhaseActive && g.Phase != PhaseDraining && retErr == nil && retained[id] == 0 {
+			continue
+		}
+		if !g.Idle {
+			steering = true
+		}
+		if c.dp.Delays(id) {
+			delays = true
 		}
 	}
-	return out
+	return steering, delays
 }
 
-// reconcileHostLocked makes the NIC offloads and root qdisc match the
-// generations that can receive packets: offloads off while any acts on
-// packets, fq while any sleeps; both restored once none does.
-func (c *Controller) reconcileHostLocked(ctx context.Context) error {
-	return c.applyHostLocked(ctx, c.hostGenerationsLocked())
+func (c *Controller) reconcileHostLocked(ctx context.Context, retained map[uint32]int, retErr error) error {
+	steering, delays := c.hostNeedsLocked(retained, retErr)
+	return c.host.reconcile(ctx, steering, delays, c.persistLocked)
 }
 
-// refreshHostLocked reconciles the host when the generations that can
-// receive packets need other settings than at the last reconciliation,
-// as when their last flow ended.
-func (c *Controller) refreshHostLocked(ctx context.Context) error {
-	gens := c.hostGenerationsLocked()
-	steering, delays := actsOnPackets(gens), c.delaysLocked(gens)
-	// A setting still owned but no longer needed is one an earlier
-	// restore failed to give back.
-	if steering == c.hostSteering && delays == c.hostDelays &&
-		(steering || c.offloads == nil) && (delays || !c.fq) {
-		return nil
-	}
-	return c.applyHostLocked(ctx, gens)
-}
-
-func (c *Controller) delaysLocked(gens []*generationState) bool {
-	for _, g := range gens {
-		if c.dp.Delays(g.ID) {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *Controller) applyHostLocked(ctx context.Context, gens []*generationState) error {
-	var errs []error
-	c.hostSteering = actsOnPackets(gens)
-	if c.hostSteering {
-		errs = append(errs, c.ensureOffloadsDown(ctx))
-	} else {
-		errs = append(errs, c.restoreOffloads(ctx))
-	}
-	c.hostDelays = c.delaysLocked(gens)
-	switch {
-	case c.hostDelays:
-		c.fqUnneededSince = time.Time{}
-		errs = append(errs, c.ensureFQLocked())
-	case !c.fq:
-	case c.fqUnneededSince.IsZero():
-		// fq frees the packets it still holds when it is removed, and a
-		// generation's last flow entry can go (evicted, collected) while
-		// its delayed packets wait: fq stays for the longest delay, and a
-		// later sweep removes it.
-		c.fqUnneededSince = c.cfg.Now()
-	case c.cfg.Now().Sub(c.fqUnneededSince) >= bpfc.MaxDelay:
-		errs = append(errs, c.restoreFQLocked())
-	}
-	return errors.Join(errs...)
-}
-
-// ensureFQLocked installs fq unless the root qdisc already honours
-// delivery times.
-func (c *Controller) ensureFQLocked() error {
-	honours, mine, err := c.cfg.FQState(c.cfg.Iface)
-	if err != nil {
-		return fmt.Errorf("read qdisc of %s: %w", c.cfg.Iface, err)
-	}
-	c.fq = mine
-	if honours {
-		return nil
-	}
-	ours, err := c.cfg.InstallFQ(c.cfg.Iface)
-	if err != nil {
-		// The kernel applies a request before acknowledging it, and the
-		// acknowledgment can be lost (ENOBUFS): look again. A root that
-		// cannot be read is taken for ours, as RestoreFQ removes only
-		// ours.
-		honours, mine, perr := c.cfg.FQState(c.cfg.Iface)
-		if perr != nil {
-			c.fq = true
-			return errors.Join(err, fmt.Errorf("read qdisc of %s: %w", c.cfg.Iface, perr))
-		}
-		c.fq = mine
-		if !honours {
-			return err
-		}
-		ours = mine
-	}
-	if ours {
-		c.fq = true
-		c.log.Infof("fq root qdisc on %s serves delayed packets", c.cfg.Iface)
-	}
-	return nil
-}
-
-func (c *Controller) restoreFQLocked() error {
-	if !c.fq {
-		return nil
-	}
-	if err := c.cfg.RestoreFQ(c.cfg.Iface); err != nil {
-		return fmt.Errorf("restore qdisc of %s: %w", c.cfg.Iface, err)
-	}
-	c.fq = false
-	c.log.Infof("removed fq root qdisc from %s", c.cfg.Iface)
-	return nil
-}
-
-func (c *Controller) ensureOffloadsDown(ctx context.Context) error {
-	if c.cfg.Iface == "" {
-		return nil
-	}
-	if c.offloads != nil {
-		if c.offloads.Interface != c.cfg.Iface {
-			return fmt.Errorf("persisted offload owner names %q, configured interface is %q", c.offloads.Interface, c.cfg.Iface)
-		}
-		return c.cfg.DisableOffloads(ctx, c.cfg.EthtoolPath, c.offloads)
-	}
-	d, err := c.cfg.CaptureOffloads(ctx, c.cfg.EthtoolPath, c.cfg.Iface)
-	if err != nil {
-		return err
-	}
-	if len(d.Features) == 0 && d.GSOMaxSegs == 0 {
-		c.log.Infof("NIC offloads already disabled on %s; controller claims no ownership", c.cfg.Iface)
-		return nil
-	}
-	c.offloads = d
-	// Ownership must be durable before the first feature is mutated.
-	if err := c.persistLocked(); err != nil {
-		c.offloads = nil
-		return err
-	}
-	if err := c.cfg.DisableOffloads(ctx, c.cfg.EthtoolPath, d); err != nil {
-		restoreErr := c.cfg.RestoreOffloads(ctx, c.cfg.EthtoolPath, d)
-		if restoreErr == nil {
-			c.offloads = nil
-		}
-		return errors.Join(err, restoreErr, c.persistLocked())
-	}
-	c.log.Infof("NIC offloads adjusted: iface=%s %s", c.cfg.Iface, d.Summary())
-	return nil
-}
-
-func (c *Controller) restoreOffloads(ctx context.Context) error {
-	if c.offloads == nil {
-		return nil
-	}
-	if err := c.cfg.RestoreOffloads(ctx, c.cfg.EthtoolPath, c.offloads); err != nil {
-		c.log.Errorf("restore NIC offloads: %v", err)
-		return errors.Join(err, c.persistLocked())
-	}
-	c.log.Infof("NIC offloads restored on %s", c.cfg.Iface)
-	c.offloads = nil
-	return c.persistLocked()
-}
-
-func (c *Controller) persistLocked() (retErr error) {
+func (c *Controller) persistLocked() error {
 	if c.cfg.StateFile == "" {
 		return nil
 	}
 	if c.persistFatal.Load() {
 		return errors.New("adapter durability failure requires process restart")
 	}
-	defer func() {
-		if retErr != nil {
-			retErr = c.persistenceFailureLocked(retErr)
-		}
-	}()
-	s := persistedState{
+	st := persistedState{
 		Version: persistedStateVersion, ActiveNew: c.activeNew, Previous: c.previous,
-		Unsafe: c.unsafe, Failure: c.failure, Offloads: c.offloads,
+		Unsafe: c.unsafe, Failure: c.failure, Offloads: c.host.offloads,
 		Generations: make([]generationState, 0, len(c.generations)),
 	}
 	for _, g := range c.generations {
-		s.Generations = append(s.Generations, *g)
+		st.Generations = append(st.Generations, *g)
 	}
-	sort.Slice(s.Generations, func(i, j int) bool { return s.Generations[i].ID < s.Generations[j].ID })
-	b, err := json.MarshalIndent(s, "", "  ")
-	if err != nil {
-		return err
+	sort.Slice(st.Generations, func(i, j int) bool { return st.Generations[i].ID < st.Generations[j].ID })
+	if err := c.store.save(st); err != nil {
+		return c.persistenceFailureLocked(err)
 	}
-	b = append(b, '\n')
-	dir := filepath.Dir(c.cfg.StateFile)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return fmt.Errorf("create adapter state directory: %w", err)
-	}
-	tmp, err := os.CreateTemp(dir, ".adapter-state-*")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	ok := false
-	defer func() {
-		_ = tmp.Close()
-		if !ok {
-			_ = os.Remove(name)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		return err
-	}
-	if _, err := tmp.Write(b); err != nil {
-		return err
-	}
-	syncFile := c.cfg.SyncFile
-	if syncFile == nil {
-		syncFile = func(file *os.File) error { return file.Sync() }
-	}
-	if err := syncFile(tmp); err != nil {
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(name, c.cfg.StateFile); err != nil {
-		return err
-	}
-	syncDirectory := c.cfg.SyncDirectory
-	if syncDirectory == nil {
-		syncDirectory = fsyncDirectory
-	}
-	if err := syncDirectory(dir); err != nil {
-		// A rename without the directory sync is not crash durable; no
-		// kernel transition may follow it.
-		ok = true
-		return fmt.Errorf("sync adapter state directory after rename: %w", err)
-	}
-	ok = true
 	return nil
 }
 
@@ -1172,62 +895,24 @@ func (c *Controller) persistenceFailureLocked(err error) error {
 	return cause
 }
 
-// loadLocked reads durable state and loads every generation it names into
-// the datapath. On error nothing stays loaded.
 func (c *Controller) loadLocked() (retErr error) {
-	if c.cfg.StateFile == "" {
-		return nil
-	}
-	f, err := os.Open(c.cfg.StateFile)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return &operationalError{err: err}
-	}
-	defer func() { _ = f.Close() }()
-	limit := int64(c.cfg.MaxGenerations)*(maxGenerationArtifact+4096) + 4096
-	b, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return &operationalError{err: fmt.Errorf("read adapter state: %w", err)}
-	}
-	if int64(len(b)) > limit {
-		return fmt.Errorf("adapter state exceeds %d-byte limit", limit)
-	}
-	var s persistedState
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&s); err != nil {
-		return fmt.Errorf("decode adapter state: %w", err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		if err == nil {
-			err = errors.New("trailing JSON value")
-		}
-		return fmt.Errorf("decode adapter state: %w", err)
-	}
-	if s.Version != persistedStateVersion {
-		return fmt.Errorf("unsupported adapter state version %d", s.Version)
+	s, err := c.store.load()
+	if err != nil || s == nil {
+		return err
 	}
 	if s.Offloads != nil {
 		if !validInterfaceName(s.Offloads.Interface) {
 			return fmt.Errorf("persisted offload owner names no valid interface: %q", s.Offloads.Interface)
 		}
-		// A configured interface other than the recorded owner's is a
-		// configuration error, not invalid state: nothing may change.
 		if s.Offloads.Interface != c.cfg.Iface {
 			return &operationalError{err: fmt.Errorf("persisted offloads belong to interface %q, configured interface is %q", s.Offloads.Interface, c.cfg.Iface)}
 		}
 	}
-	// Offload ownership is kept even when the generations cannot be
-	// loaded, so startup restores what a previous process changed.
-	c.offloads = s.Offloads
+	c.host.offloads = s.Offloads
 	if len(s.Generations) > c.cfg.MaxGenerations {
 		return fmt.Errorf("adapter state has %d generations, exceeding configured maximum %d", len(s.Generations), c.cfg.MaxGenerations)
 	}
-	// Every artifact is validated before any is loaded: a changed binary
-	// must never partially load old intent.
+
 	type entry struct {
 		saved    generationState
 		artifact adapter.Artifact
@@ -1297,81 +982,10 @@ func (c *Controller) loadLocked() (retErr error) {
 		}
 		c.generations[e.saved.ID].Phase = e.saved.Phase
 	}
-	if err := c.validateResourceBudgetsLocked(); err != nil {
-		return fmt.Errorf("adapter state resource budget: %w", err)
-	}
 	c.activeNew, c.previous, c.unsafe, c.failure = s.ActiveNew, s.Previous, s.Unsafe, s.Failure
 	return nil
 }
 
-// validInterfaceName reports whether Linux accepts name for an interface
-// (dev_valid_name).
-func validInterfaceName(name string) bool {
-	if name == "" || len(name) >= 16 || name == "." || name == ".." {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		switch name[i] {
-		case 0, '/', ':', ' ', '\t', '\n', '\v', '\f', '\r', 0xa0: // the kernel's isspace includes 0xa0
-			return false
-		}
-	}
-	return true
-}
-
-// operationalError is a failure to read durable state, to load a
-// generation it names, or to match its offload ownership to the
-// configuration, that says nothing about the state: the same state can
-// load on a later start.
-type operationalError struct{ err error }
-
-func (e *operationalError) Error() string { return e.err.Error() }
-
-func (e *operationalError) Unwrap() error { return e.err }
-
-const (
-	resourceHandshake = "handshake_scoped"
-	resourceEvery     = "every_packet"
-)
-
-func resourceClass(scope Scope) string {
-	if !establishmentOnly(scope.Outbound) || !establishmentOnly(scope.Inbound) {
-		return resourceEvery
-	}
-	return resourceHandshake
-}
-
-func establishmentOnly(selector Selector) bool {
-	if selector.Any {
-		return false
-	}
-	for _, match := range selector.Flags {
-		if match.Mask != 0xff || (match.Value != 0x02 && match.Value != 0x12) {
-			return false
-		}
-	}
-	return true
-}
-
-func (c *Controller) validateResourceBudgetsLocked() error {
-	scoped, every := 0, 0
-	for _, gen := range c.generations {
-		if resourceClass(gen.Scope) == resourceEvery {
-			every++
-		} else {
-			scoped++
-		}
-	}
-	if scoped > c.cfg.MaxScopedGenerations {
-		return fmt.Errorf("handshake-scoped generation budget is full (%d); drain and garbage-collect one before prepare", c.cfg.MaxScopedGenerations)
-	}
-	if every > c.cfg.MaxEveryPacketGenerations {
-		return fmt.Errorf("every-packet generation budget is full (%d); drain and garbage-collect one before prepare", c.cfg.MaxEveryPacketGenerations)
-	}
-	return nil
-}
-
-// nextGenerationLocked returns the lowest unused generation ID, or 0.
 func (c *Controller) nextGenerationLocked() uint32 {
 	for id := uint32(1); id <= bpfc.MaxGeneration; id++ {
 		if c.generations[id] == nil {
@@ -1379,62 +993,4 @@ func (c *Controller) nextGenerationLocked() uint32 {
 		}
 	}
 	return 0
-}
-
-func fsyncDirectory(path string) error {
-	dir, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = dir.Close() }()
-	return dir.Sync()
-}
-
-func (c *Controller) quarantineStateLocked() (string, error) {
-	if c.cfg.StateFile == "" {
-		return "", errors.New("adapter state path is empty")
-	}
-	dir := filepath.Dir(c.cfg.StateFile)
-	var quarantine string
-	for attempt := 0; attempt < 100; attempt++ {
-		quarantine = fmt.Sprintf("%s.quarantine-%d-%d", c.cfg.StateFile, time.Now().UnixNano(), attempt)
-		if _, err := os.Lstat(quarantine); errors.Is(err, os.ErrNotExist) {
-			break
-		} else if err != nil {
-			return "", err
-		}
-		quarantine = ""
-	}
-	if quarantine == "" {
-		return "", errors.New("could not allocate a unique quarantine path")
-	}
-	if err := os.Rename(c.cfg.StateFile, quarantine); err != nil {
-		return "", err
-	}
-	syncDirectory := c.cfg.SyncDirectory
-	if syncDirectory == nil {
-		syncDirectory = fsyncDirectory
-	}
-	if err := syncDirectory(dir); err != nil {
-		return "", fmt.Errorf("sync quarantine rename: %w", err)
-	}
-	return quarantine, nil
-}
-
-func describe(sel Selector) string {
-	switch {
-	case sel.Any:
-		return "all"
-	case sel.Empty():
-		return "none"
-	default:
-		out := ""
-		for i, f := range sel.Flags {
-			if i > 0 {
-				out += ","
-			}
-			out += fmt.Sprintf("flags&%#02x==%#02x", f.Mask, f.Value)
-		}
-		return out
-	}
 }

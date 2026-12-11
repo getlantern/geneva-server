@@ -21,9 +21,9 @@ type snapshotSource struct{ snap engine.Snapshot }
 func (s *snapshotSource) Snapshot() engine.Snapshot { return s.snap }
 
 func zeroCensor() censor.Source {
-	return censor.NewKernelSource(func(context.Context) (map[string]uint64, error) {
-		return map[string]uint64{}, nil
-	}, -1)
+	return censor.NewKernelSource(func() ([]uint64, error) {
+		return nil, nil
+	})
 }
 
 // collect registers the instruments against a manual reader and returns one

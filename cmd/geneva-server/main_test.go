@@ -21,18 +21,13 @@ func TestValidateGenerationBudget(t *testing.T) {
 		}
 	}
 	o := validRun("eval")
-	if err := o.validate(); err != nil || o.MaxGenerations != 3 || o.MaxScopedGenerations != 3 || o.MaxEveryPacketGenerations != 2 {
-		t.Fatalf("default budgets = total %d scoped %d every %d, %v", o.MaxGenerations, o.MaxScopedGenerations, o.MaxEveryPacketGenerations, err)
+	if err := o.validate(); err != nil || o.MaxGenerations != 3 {
+		t.Fatalf("default budget = %d, %v", o.MaxGenerations, err)
 	}
 	o = validRun("eval")
 	o.MaxGenerations = 1
-	if err := o.validate(); err != nil || o.MaxScopedGenerations != 1 || o.MaxEveryPacketGenerations != 1 {
-		t.Fatalf("single-generation defaults = scoped %d every %d, %v", o.MaxScopedGenerations, o.MaxEveryPacketGenerations, err)
-	}
-	o = validRun("eval")
-	o.MaxGenerations, o.MaxScopedGenerations = 2, 3
-	if err := o.validate(); err == nil {
-		t.Fatal("accepted scoped budget above total")
+	if err := o.validate(); err != nil || o.MaxGenerations != 1 {
+		t.Fatalf("single-generation budget = %d, %v", o.MaxGenerations, err)
 	}
 }
 

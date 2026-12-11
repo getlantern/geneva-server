@@ -257,10 +257,7 @@ unloads a generation it deletes the generation's remaining entries, so a
 reused ID (1..4095) never inherits flows.
 
 At most three generations are retained by default; change this deliberately
-with `--max-generations` (1..32). The handshake-scoped and every-packet subsets
-also have separate `--max-scoped-generations` (default three) and
-`--max-every-packet-generations` (default two) limits. Prepare rejects when any
-applicable budget is full, and status exposes the generation resource class.
+with `--max-generations` (1..32). Prepare rejects when the budget is full.
 Lifecycle status reports connection counts and bare lowercase SHA-256 hex
 digests, never raw DNA. `/healthz` uses the cached lifecycle view and does not
 walk the flow table; an integrity latch returns HTTP 503 while the local

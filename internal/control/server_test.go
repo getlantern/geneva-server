@@ -194,9 +194,11 @@ func TestMetricsEndpointGone(t *testing.T) {
 func TestHealthzReportsInboundTCP(t *testing.T) {
 	eng := fakeEngine{}
 	// One inbound SYN, so the reported counts are non-trivially populated.
-	obs := censor.NewKernelSource(func(context.Context) (map[string]uint64, error) {
-		return map[string]uint64{"syn": 1}, nil
-	}, -1)
+	counts := make([]uint64, int(censor.EventUndecodable)+1)
+	counts[censor.EventSYN] = 1
+	obs := censor.NewKernelSource(func() ([]uint64, error) {
+		return counts, nil
+	})
 
 	srv := httptest.NewServer(New(Providers{
 		Mode:       "eval",
