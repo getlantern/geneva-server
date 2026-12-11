@@ -237,7 +237,8 @@ generation's strategy. Changing `--flow-table-size` replaces the pinned table
 at the next start, so open connections pass unprocessed after it.
 
 The flow table is pinned, so it outlives the process: after a restart or
-upgrade, open connections continue on their generation. While no process is
+upgrade, open connections continue on their generation, unless the new
+process's table has another capacity or key or entry size and replaces it. While no process is
 running, nothing is attached and traffic passes untouched. A second process
 cannot attach over the same `--bpffs-dir`; the directory is held under an
 exclusive lock and the second one exits with an error.

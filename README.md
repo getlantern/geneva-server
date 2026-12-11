@@ -159,9 +159,9 @@ connection's 4-tuple, holding its generation, the client's ISN, FIN/RST bits
 and the time it last saw a packet (`--flow-table-size` entries, 262144 by
 default). A connection evicted from a full table passes unprocessed from then
 on; it is never given another generation's strategy. A start whose pinned table
-does not match the one it would create (another `--flow-table-size`, or a build
-with another entry layout) replaces the table before it reads any state, so
-every open connection passes unprocessed from then on.
+has another capacity (`--flow-table-size`) or key or entry size than the one it
+would create replaces the table before it reads any state, so every open
+connection passes unprocessed from then on.
 
 A connection counts towards its generation's drain until it is reset (and
 sends nothing more), both sides have sent FIN, it has been half-closed and silent for two minutes, or it
@@ -200,8 +200,8 @@ successful activation clears it. A restart whose first read of the root qdisc
 fails, that cannot read the state or load a generation the state names for an
 operational reason (memory, permissions), or whose `--iface` is not the one the
 recorded offloads belong to, exits with an error and leaves the state file, the
-flow table, the offloads and fq for the next start; only a pinned table that
-did not match has been replaced by then (see above). One that fails later,
+flow table, the offloads and fq for the next start; only a pinned table of
+another size has been replaced by then (see above). One that fails later,
 applying the offloads or fq its generations need, tries to restore the
 offloads as it stops, logging any failure, and leaves fq for the next start to
 remove. Production
