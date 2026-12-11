@@ -66,10 +66,14 @@ drain of a known generation, or GC) at least 10 seconds after one first found no
 generation needing it, for the packets it still holds. The state does not
 record `fq`: its handle `6e76:` marks it as the sidecar's, so a sidecar removes
 an fq a previous one installed, only that fq is ever removed, and the sidecar
-never replaces a root someone else installed. A sidecar that cannot read its
-state or load a generation it names for an operational reason, or that is
+never replaces a root someone else installed. Run one sidecar per interface:
+offloads and `fq` belong to the interface, and a second sidecar on it would
+remove the first one's `fq`. A sidecar that cannot read the root qdisc, its
+state, or a generation the state names for an operational reason, or that is
 configured with another `--iface` than the one the state records the offloads
-for, refuses to start and leaves the offloads and `fq` for the next start. A sidecar with no strategy leaves the NIC alone.
+for, refuses to start and leaves the offloads and `fq` for the next start. A
+sidecar with no strategy leaves the NIC alone, apart from removing an `fq` a
+previous sidecar left behind.
 
 A generation that uses `sleep` sets each delayed packet's delivery time, which
 only the `fq` qdisc honours. While one is serving, the sidecar installs `fq` as
