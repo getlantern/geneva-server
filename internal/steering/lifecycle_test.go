@@ -199,6 +199,9 @@ type fakeHost struct {
 	raced       bool // someone else's fq appears as InstallFQ runs
 	ackLost     bool // InstallFQ installs fq but reports an error
 	stateErr    error
+	// failReadback fails FQState while our fq is installed.
+	failReadback bool
+	stateReads   int
 }
 
 func (h *fakeHost) configure(cfg *Config) {
@@ -222,8 +225,12 @@ func (h *fakeHost) configure(cfg *Config) {
 		return nil
 	}
 	cfg.FQState = func(string) (bool, bool, error) {
+		h.stateReads++
 		if h.stateErr != nil {
 			return false, false, h.stateErr
+		}
+		if h.failReadback && h.fq {
+			return false, false, errors.New("list qdiscs: no buffer space available")
 		}
 		return h.honours || h.fq, h.fq, nil
 	}
@@ -1264,22 +1271,88 @@ func TestPreviousProcessFQIsRemoved(t *testing.T) {
 }
 
 // TestLostFQAcknowledgmentKeepsOwnership pins that an fq the kernel
-// installed though its acknowledgment was lost is still removed once
+// installed though its acknowledgment was lost serves the activation, and
+// that one whose install cannot be confirmed is still removed once
 // nothing sleeps.
 func TestLostFQAcknowledgmentKeepsOwnership(t *testing.T) {
+	ctx := context.Background()
 	h := newHarness(t)
 	h.host.ackLost = true
 	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
 	h.prepare(sleepy)
-	if err := h.c.ActivateForNewConnections(context.Background(), sleepy); err == nil {
-		t.Fatal("activation succeeded though fq could not be installed")
-	}
+	h.activate(sleepy)
 	if !h.host.fq || !h.c.State().FQInstalled {
-		t.Fatalf("fq installed despite the lost acknowledgment not taken for ours: fq %v state %+v", h.host.fq, h.c.State())
+		t.Fatalf("confirmed fq not taken for ours: fq %v state %+v", h.host.fq, h.c.State())
+	}
+	if err := h.c.DeactivateForNewConnections(ctx, sleepy.Identity()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.c.Drain(ctx, sleepy.Identity()); err != nil {
+		t.Fatal(err)
 	}
 	h.settle()
 	if h.host.fq {
-		t.Fatal("fq kept after the activation that needed it failed")
+		t.Fatal("fq kept after the sleeping generation went")
+	}
+
+	u := newHarness(t)
+	u.host.ackLost, u.host.failReadback = true, true
+	us := lifecycleArtifact(t, "sleepy", sleepDNA)
+	u.prepare(us)
+	if err := u.c.ActivateForNewConnections(ctx, us); err == nil {
+		t.Fatal("activation succeeded though fq could not be confirmed")
+	}
+	if !u.c.State().FQInstalled {
+		t.Fatal("unconfirmed fq not taken for ours")
+	}
+	u.host.failReadback = false
+	u.settle()
+	if u.host.fq {
+		t.Fatal("unconfirmed fq kept after the activation that needed it failed")
+	}
+}
+
+// TestStartReadsTheRootOnce pins that Start's reconciliation uses Start's
+// read of the root qdisc, so no later read can fail after the start has
+// changed something.
+func TestStartReadsTheRootOnce(t *testing.T) {
+	h := newHarness(t)
+	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
+	h.prepare(sleepy)
+	h.activate(sleepy)
+	h.host.fq = false // a reboot
+	h.host.stateReads = 0
+	h.restart()
+	if h.host.stateReads != 1 || !h.host.fq {
+		t.Fatalf("start read the root %d times; fq %v", h.host.stateReads, h.host.fq)
+	}
+}
+
+// TestFQIsNeverPersisted pins that installing fq writes no state beyond
+// the activation's own, and that the state never names it.
+func TestFQIsNeverPersisted(t *testing.T) {
+	syncs := func(dna string) (int, string) {
+		t.Helper()
+		h := newHarness(t)
+		h.host.preDisabled = true // no offload ownership to record
+		a := lifecycleArtifact(t, "a", dna)
+		h.prepare(a)
+		n := 0
+		h.c.cfg.SyncFile = func(*os.File) error { n++; return nil }
+		h.activate(a)
+		b, err := os.ReadFile(h.state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n, string(b)
+	}
+	plain, _ := syncs(genOneDNA)
+	sleeping, state := syncs(sleepDNA)
+	if sleeping != plain {
+		t.Fatalf("activating a sleeping generation wrote the state %d times, a plain one %d", sleeping, plain)
+	}
+	if strings.Contains(state, "fq") {
+		t.Fatalf("state names fq:\n%s", state)
 	}
 }
 
