@@ -92,6 +92,7 @@ const (
 	dsHdr    = -48  // 20 bytes of IPv4 header, then 20 of TCP
 	dsFlowK  = -64  // flow key
 	dsFlowV  = -96  // flow value
+	dsOld    = -72  // u64 generation and ISN of the entry a SYN may replace
 	dsSample = -232 // canary record
 	dsFib    = -320 // struct bpf_fib_lookup (64 bytes)
 )
@@ -323,7 +324,9 @@ func Dispatcher(c DispatcherConfig) (*ebpf.ProgramSpec, error) {
 			asm.And.Imm(asm.R1, 0x12),
 			asm.JNE.Imm(asm.R1, 0x02, "tracked"),
 			asm.JEq.Imm(asm.R7, 0, "assign"),
-			asm.LoadMem(asm.R1, asm.R7, FlowISN, asm.Word),
+			asm.LoadMem(asm.R1, asm.R7, FlowGen, asm.DWord),
+			asm.StoreMem(asm.RFP, dsOld, asm.R1, asm.DWord),
+			asm.LoadMem(asm.R1, asm.RFP, dsOld+FlowISN, asm.Word),
 			asm.LoadMem(asm.R2, asm.RFP, dsHdr+20+4, asm.Word),
 			asm.JEq.Reg(asm.R1, asm.R2, "tracked"),
 			asm.LoadMem(asm.R1, asm.R7, FlowFlags, asm.Word),
@@ -358,22 +361,32 @@ func Dispatcher(c DispatcherConfig) (*ebpf.ProgramSpec, error) {
 			asm.StoreImm(asm.RFP, dsFlowV+12, 0, asm.Word),
 			asm.FnKtimeGetNs.Call(),
 			asm.StoreMem(asm.RFP, dsFlowV+FlowLastSeen, asm.R0, asm.DWord),
+			// Two copies of the SYN on two CPUs can both decide to assign,
+			// and across an activation they would pick different
+			// generations. Only one claims the entry: a first assignment
+			// only inserts, and a replacement swaps generation and ISN only
+			// if they are still the ones it decided on. The loser follows
+			// the winner's entry.
+			asm.JNE.Imm(asm.R7, 0, "replace"),
 			asm.LoadMapPtr(asm.R1, 0).WithReference(string(FlowMap)),
 			asm.Mov.Reg(asm.R2, asm.RFP),
 			asm.Add.Imm(asm.R2, dsFlowK),
 			asm.Mov.Reg(asm.R3, asm.RFP),
 			asm.Add.Imm(asm.R3, dsFlowV),
-			// A first assignment only inserts: two copies of the SYN on
-			// two CPUs can both miss the entry, and across an activation
-			// they would pick different generations. The loser follows
-			// the winner's entry.
-			asm.Mov.Imm(asm.R4, 0), // BPF_ANY
-			asm.JNE.Imm(asm.R7, 0, "update"),
 			asm.Mov.Imm(asm.R4, 1), // BPF_NOEXIST
-			asm.FnMapUpdateElem.Call().WithSymbol("update"),
+			asm.FnMapUpdateElem.Call(),
 			asm.JEq.Imm(asm.R0, 0, "stored"),
-			asm.JNE.Imm(asm.R7, 0, pass),
-			asm.LoadMapPtr(asm.R1, 0).WithReference(string(FlowMap)),
+			asm.Ja.Label("relookup"),
+			asm.LoadMem(asm.R0, asm.RFP, dsOld, asm.DWord).WithSymbol("replace"),
+			asm.LoadMem(asm.R1, asm.RFP, dsFlowV+FlowGen, asm.DWord),
+			atomicCmpXchg64(asm.R7, asm.R1, FlowGen),
+			asm.LoadMem(asm.R1, asm.RFP, dsOld, asm.DWord),
+			asm.JNE.Reg(asm.R0, asm.R1, "relookup"),
+			asm.StoreImm(asm.R7, FlowFlags, 0, asm.Word),
+			asm.FnKtimeGetNs.Call(),
+			asm.StoreMem(asm.R7, FlowLastSeen, asm.R0, asm.DWord),
+			asm.Ja.Label("stored"),
+			asm.LoadMapPtr(asm.R1, 0).WithReference(string(FlowMap)).WithSymbol("relookup"),
 			asm.Mov.Reg(asm.R2, asm.RFP),
 			asm.Add.Imm(asm.R2, dsFlowK),
 			asm.FnMapLookupElem.Call(),
@@ -562,6 +575,18 @@ func atomicAnd(dst, src asm.Register, off int16) asm.Instruction {
 		Src:      src,
 		Offset:   off,
 		Constant: int64(asm.AndAtomic >> 8),
+	}
+}
+
+// atomicCmpXchg64 stores src at dst+off if the u64 there equals r0, and
+// loads what was there into r0 either way.
+func atomicCmpXchg64(dst, src asm.Register, off int16) asm.Instruction {
+	return asm.Instruction{
+		OpCode:   asm.OpCode(asm.StXClass).SetMode(asm.AtomicMode).SetSize(asm.DWord),
+		Dst:      dst,
+		Src:      src,
+		Offset:   off,
+		Constant: int64(asm.CmpXchg >> 8),
 	}
 }
 
