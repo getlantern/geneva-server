@@ -78,8 +78,9 @@ Scope is **IPv4/TCP only** (no UDP, no IPv6), matching the library. It needs
   `BPF_F_INGRESS`.
 - **Sleep** sets the packet's delivery time (EDT). Only the `fq` qdisc honours
   it, so while a generation that sleeps is serving, the controller installs
-  `fq` as the root qdisc if the root does not already honour delivery times,
-  and removes it afterwards.
+  `fq` as the root qdisc if the root is the kernel's default, and removes it
+  afterwards. A root an operator configured that does not honour delivery
+  times is left alone and the activation fails.
 - **Checksums** follow the library: it recomputes them after every edit and
   leaves a checksum a strategy tampers alone. Egress packets with a pending
   checksum offload are finished in the program so the kernel's own fold puts

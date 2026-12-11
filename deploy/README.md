@@ -60,14 +60,14 @@ once no active or draining generation needs them and no drained one has a
 connection left in the flow table, or at once when the sidecar stops. A
 generation stays draining until a drain call finds it empty; the sweep does not
 advance it. While the sidecar runs, `fq` is removed only by a reconciliation
-(the 30-second sweep or any lifecycle request: activate, rollback, drain, GC) at
-least 10 seconds after one first found no generation needing it, for the packets
-it still holds. Only the fq the sidecar installed (handle `6e76:`) is ever
-removed, and the sidecar never replaces a root someone else installed. A sidecar
-that cannot read its state or load a generation it names for an operational
-reason, or that is configured with another `--iface` than the one the state
-records them for, refuses to start and leaves them for the next start. A sidecar
-with no strategy leaves the NIC alone.
+(the 30-second sweep, or an activation or rollback that switches generation, a
+drain of a known generation, or GC) at least 10 seconds after one first found no
+generation needing it, for the packets it still holds. Only the fq the sidecar
+installed (handle `6e76:`) is ever removed, and the sidecar never replaces a
+root someone else installed. A sidecar that cannot read its state or load a
+generation it names for an operational reason, or that is configured with
+another `--iface` than the one the state records them for, refuses to start and
+leaves them for the next start. A sidecar with no strategy leaves the NIC alone.
 
 A generation that uses `sleep` sets each delayed packet's delivery time, which
 only the `fq` qdisc honours. While one is serving, the sidecar installs `fq` as
