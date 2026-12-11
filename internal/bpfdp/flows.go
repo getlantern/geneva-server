@@ -108,6 +108,20 @@ func (d *Datapath) FlowCounts(idleAfter time.Duration) (map[uint32]int, error) {
 	return counts, err
 }
 
+// Retained counts each generation's flow table entries, those of ended
+// connections the sweep has not deleted yet included: the dispatchers run
+// a generation for every packet that finds an entry.
+func (d *Datapath) Retained() (map[uint32]int, error) {
+	counts := map[uint32]int{}
+	err := d.eachFlow(func(_ []byte, f flow) error {
+		if f.gen != 0 {
+			counts[f.gen]++
+		}
+		return nil
+	})
+	return counts, err
+}
+
 // Sweep deletes flows that ended, and flows of generations that are not
 // loaded. It returns how many it deleted.
 func (d *Datapath) Sweep() (int, error) {

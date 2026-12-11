@@ -139,24 +139,41 @@ func (d *Datapath) Delays(id uint32) bool {
 func (d *Datapath) Remove(id uint32) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	purge := func() error {
-		if _, err := d.purgeFlows(func(gen uint32) bool { return gen == id }); err != nil {
-			return fmt.Errorf("purge flows of generation %d: %w", id, err)
+	if d.gens[id] != nil {
+		active, err := d.activeLocked()
+		if err != nil {
+			return err
 		}
+		if active == id {
+			return fmt.Errorf("generation %d is active", id)
+		}
+		if err := d.unloadLocked(id); err != nil {
+			return err
+		}
+	}
+	// An ID no longer loaded was unloaded by an earlier call whose purge
+	// failed, or by Unload: finish it.
+	if _, err := d.purgeFlows(func(gen uint32) bool { return gen == id }); err != nil {
+		return fmt.Errorf("purge flows of generation %d: %w", id, err)
+	}
+	return nil
+}
+
+// Unload unloads generation id and keeps its flows: a later Load of the
+// same strategy as id resumes them. Until then their packets pass
+// unprocessed. It is for undoing loads, before any connection of this
+// process was assigned to id; the flows may be pinned by a previous one.
+func (d *Datapath) Unload(id uint32) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.gens[id] == nil {
 		return nil
 	}
+	return d.unloadLocked(id)
+}
+
+func (d *Datapath) unloadLocked(id uint32) error {
 	g := d.gens[id]
-	if g == nil {
-		// Unloaded by an earlier call whose purge failed: finish it.
-		return purge()
-	}
-	active, err := d.activeLocked()
-	if err != nil {
-		return err
-	}
-	if active == id {
-		return fmt.Errorf("generation %d is active", id)
-	}
 	var errs []error
 	for i := range 2 {
 		if err := d.progs[i].Delete(id); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
@@ -171,7 +188,7 @@ func (d *Datapath) Remove(id uint32) error {
 	}
 	g.close()
 	delete(d.gens, id)
-	return purge()
+	return nil
 }
 
 func (d *Datapath) activeLocked() (uint32, error) {
