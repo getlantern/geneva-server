@@ -15,7 +15,7 @@ import (
 const (
 	// HalfClosedTimeout ends a flow that saw a FIN one way and then
 	// nothing for this long, like conntrack's FIN_WAIT/CLOSE_WAIT.
-	HalfClosedTimeout = 2 * time.Minute
+	HalfClosedTimeout = bpfc.FlowReuseAfter
 	// ClosedGrace keeps a closed flow's entry for late retransmissions.
 	ClosedGrace = 30 * time.Second
 	// MaxIdle drops a flow silent this long, like conntrack's ESTABLISHED
@@ -24,8 +24,8 @@ const (
 )
 
 type flow struct {
-	gen, flags uint32
-	idle       time.Duration
+	gen, isn, flags uint32
+	idle            time.Duration
 }
 
 func (f flow) closed() bool {
@@ -74,6 +74,7 @@ func (d *Datapath) eachFlow(fn func(key []byte, f flow) error) error {
 		}
 		f := flow{
 			gen:   binary.NativeEndian.Uint32(val[bpfc.FlowGen:]),
+			isn:   binary.NativeEndian.Uint32(val[bpfc.FlowISN:]),
 			flags: binary.NativeEndian.Uint32(val[bpfc.FlowFlags:]),
 			idle:  idle,
 		}
@@ -84,11 +85,12 @@ func (d *Datapath) eachFlow(fn func(key []byte, f flow) error) error {
 	return it.Err()
 }
 
-// FlowCounts counts each generation's live flows.
+// FlowCounts counts each generation's live flows. Pass-through flows
+// (generation 0) are not counted.
 func (d *Datapath) FlowCounts(idleAfter time.Duration) (map[uint32]int, error) {
 	counts := map[uint32]int{}
 	err := d.eachFlow(func(_ []byte, f flow) error {
-		if f.live(idleAfter) {
+		if f.gen != 0 && f.live(idleAfter) {
 			counts[f.gen]++
 		}
 		return nil
@@ -101,18 +103,26 @@ func (d *Datapath) FlowCounts(idleAfter time.Duration) (map[uint32]int, error) {
 func (d *Datapath) Sweep() (int, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.purgeFlows(func(gen uint32) bool { return d.gens[gen] == nil })
+	return d.purgeFlows(func(gen uint32) bool { return gen != 0 && d.gens[gen] == nil })
+}
+
+type staleFlow struct {
+	key      []byte
+	gen, isn uint32
 }
 
 // purgeFlows deletes flows whose generation matches, and flows that ended.
+// A client can open a new connection on the same tuple while the scan
+// runs, and the dispatcher replaces the entry, so each entry is read again
+// and deleted only if it is still the connection the scan selected.
 func (d *Datapath) purgeFlows(match func(gen uint32) bool) (int, error) {
-	var stale [][]byte
+	var stale []staleFlow
 	err := d.eachFlow(func(key []byte, f flow) error {
 		ended := (f.closed() && f.idle >= ClosedGrace) ||
 			(f.flags != 0 && f.idle >= HalfClosedTimeout) ||
 			f.idle >= MaxIdle
 		if ended || match(f.gen) {
-			stale = append(stale, append([]byte(nil), key...))
+			stale = append(stale, staleFlow{key: append([]byte(nil), key...), gen: f.gen, isn: f.isn})
 		}
 		return nil
 	})
@@ -120,8 +130,20 @@ func (d *Datapath) purgeFlows(match func(gen uint32) bool) (int, error) {
 		return 0, err
 	}
 	n := 0
-	for _, k := range stale {
-		err := d.flows.Delete(k)
+	val := make([]byte, bpfc.FlowValueSize)
+	for _, sf := range stale {
+		err := d.flows.Lookup(sf.key, val)
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			continue
+		}
+		if err != nil {
+			return n, err
+		}
+		if binary.NativeEndian.Uint32(val[bpfc.FlowGen:]) != sf.gen ||
+			binary.NativeEndian.Uint32(val[bpfc.FlowISN:]) != sf.isn {
+			continue
+		}
+		err = d.flows.Delete(sf.key)
 		switch {
 		case err == nil:
 			n++

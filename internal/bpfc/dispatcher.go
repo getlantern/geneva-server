@@ -3,6 +3,7 @@ package bpfc
 import (
 	"encoding/binary"
 	"fmt"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -24,7 +25,7 @@ const (
 const (
 	FlowKeySize   = 12 // client IPv4, server IPv4, client port, server port (network order)
 	FlowValueSize = 24
-	FlowGen       = 0  // u32 generation
+	FlowGen       = 0  // u32 generation; 0 passes the flow through
 	FlowISN       = 4  // u32 client initial sequence number
 	FlowFlags     = 8  // u32 FlowFIN* bits
 	FlowLastSeen  = 16 // u64 CLOCK_MONOTONIC ns of the last packet
@@ -36,6 +37,11 @@ const (
 	FlowFINServer = 1 << 1
 	FlowRST       = 1 << 2
 )
+
+// FlowReuseAfter is how long a flow must be silent before a SYN with
+// another ISN may replace its entry. It matches how long a half-closed
+// flow is kept.
+const FlowReuseAfter = 2 * time.Minute
 
 // Config map layout: one u32 holding the generation new flows get.
 const ConfigValueSize = 8
@@ -296,28 +302,43 @@ func Dispatcher(c DispatcherConfig) (*ebpf.ProgramSpec, error) {
 		asm.Mov.Reg(asm.R7, asm.R0), // r7 = flow entry or NULL
 	)
 	if in {
-		// A SYN without ACK opens a connection: it gets the active
-		// generation unless it retransmits the SYN of a live entry.
+		// A SYN without ACK opens a connection. It gets the active
+		// generation, or 0 (pass-through) while none is active, so a
+		// retransmission of it keeps its treatment across an activation.
+		// A SYN with another ISN replaces only an entry whose flow ended
+		// or went silent: the kernel answers a SYN on a live connection
+		// with a challenge ACK, so one that claims to open it again is
+		// spoofed or stale, and must not move the connection.
 		emit(
 			asm.Mov.Reg(asm.R1, asm.R9),
 			asm.And.Imm(asm.R1, 0x12),
 			asm.JNE.Imm(asm.R1, 0x02, "tracked"),
 			asm.JEq.Imm(asm.R7, 0, "assign"),
-			asm.LoadMem(asm.R1, asm.R7, FlowFlags, asm.Word),
-			asm.JNE.Imm(asm.R1, 0, "assign"),
 			asm.LoadMem(asm.R1, asm.R7, FlowISN, asm.Word),
 			asm.LoadMem(asm.R2, asm.RFP, dsHdr+20+4, asm.Word),
 			asm.JEq.Reg(asm.R1, asm.R2, "tracked"),
+			asm.LoadMem(asm.R1, asm.R7, FlowFlags, asm.Word),
+			asm.Mov.Reg(asm.R2, asm.R1),
+			asm.And.Imm(asm.R2, FlowRST),
+			asm.JNE.Imm(asm.R2, 0, "assign"),
+			asm.And.Imm(asm.R1, FlowFINClient|FlowFINServer),
+			asm.JEq.Imm(asm.R1, FlowFINClient|FlowFINServer, "assign"),
+			asm.FnKtimeGetNs.Call(),
+			asm.LoadMem(asm.R1, asm.R7, FlowLastSeen, asm.DWord),
+			asm.Sub.Reg(asm.R0, asm.R1),
+			asm.LoadImm(asm.R1, int64(FlowReuseAfter), asm.DWord),
+			asm.JGT.Reg(asm.R0, asm.R1, "assign"),
+			asm.Ja.Label("tracked"),
 
-			asm.StoreImm(asm.RFP, dsKey, 0, asm.Word).WithSymbol("assign"),
+			asm.Mov.Imm(asm.R8, 0).WithSymbol("assign"),
+			asm.StoreImm(asm.RFP, dsKey, 0, asm.Word),
 			asm.LoadMapPtr(asm.R1, 0).WithReference(string(ConfigMap)),
 			asm.Mov.Reg(asm.R2, asm.RFP),
 			asm.Add.Imm(asm.R2, dsKey),
 			asm.FnMapLookupElem.Call(),
-			asm.JEq.Imm(asm.R0, 0, "unassign"),
+			asm.JEq.Imm(asm.R0, 0, "store"),
 			asm.LoadMem(asm.R8, asm.R0, 0, asm.Word),
-			asm.JEq.Imm(asm.R8, 0, "unassign"),
-			asm.StoreMem(asm.RFP, dsFlowV+FlowGen, asm.R8, asm.Word),
+			asm.StoreMem(asm.RFP, dsFlowV+FlowGen, asm.R8, asm.Word).WithSymbol("store"),
 			asm.LoadMem(asm.R1, asm.RFP, dsHdr+20+4, asm.Word),
 			asm.StoreMem(asm.RFP, dsFlowV+FlowISN, asm.R1, asm.Word),
 			asm.StoreImm(asm.RFP, dsFlowV+FlowFlags, 0, asm.Word),
@@ -331,21 +352,14 @@ func Dispatcher(c DispatcherConfig) (*ebpf.ProgramSpec, error) {
 			asm.Add.Imm(asm.R3, dsFlowV),
 			asm.Mov.Imm(asm.R4, 0), // BPF_ANY
 			asm.FnMapUpdateElem.Call(),
+			asm.JEq.Imm(asm.R8, 0, "pass_through"),
 		)
 		emit(dispatchStat(DispatchAssigned)...)
 		emit(asm.Ja.Label("dispatch"))
-		// No generation is active: the connection stays untouched, and a
-		// stale entry for the tuple must not claim it.
-		emit(
-			asm.JEq.Imm(asm.R7, 0, pass).WithSymbol("unassign"),
-			asm.LoadMapPtr(asm.R1, 0).WithReference(string(FlowMap)),
-			asm.Mov.Reg(asm.R2, asm.RFP),
-			asm.Add.Imm(asm.R2, dsFlowK),
-			asm.FnMapDeleteElem.Call(),
-			asm.Ja.Label(pass),
-		)
 	}
-	// An existing flow: refresh it and note how it ends.
+	// An existing flow: refresh it and note how it ends. A later packet
+	// without RST clears an RST mark: a connection that keeps talking was
+	// not reset, and an inbound RST may be spoofed.
 	finBit := int32(FlowFINServer)
 	if in {
 		finBit = FlowFINClient
@@ -365,12 +379,27 @@ func Dispatcher(c DispatcherConfig) (*ebpf.ProgramSpec, error) {
 		asm.Or.Imm(asm.R1, finBit),
 		asm.Mov.Reg(asm.R2, asm.R9).WithSymbol("no_fin"),
 		asm.And.Imm(asm.R2, 0x04),
-		asm.JEq.Imm(asm.R2, 0, "no_rst"),
-		asm.Or.Imm(asm.R1, FlowRST),
-		asm.JEq.Imm(asm.R1, 0, "flags_done").WithSymbol("no_rst"),
+		asm.JNE.Imm(asm.R2, 0, "rst"),
+		asm.LoadMem(asm.R2, asm.R7, FlowFlags, asm.Word),
+		asm.And.Imm(asm.R2, FlowRST),
+		asm.JEq.Imm(asm.R2, 0, "set_flags"),
+		asm.Mov.Imm(asm.R2, ^int32(FlowRST)),
+		atomicAnd(asm.R7, asm.R2, FlowFlags),
+		asm.Ja.Label("set_flags"),
+		asm.Or.Imm(asm.R1, FlowRST).WithSymbol("rst"),
+		asm.JEq.Imm(asm.R1, 0, "flags_done").WithSymbol("set_flags"),
 		atomicOr(asm.R7, asm.R1, FlowFlags),
 		asm.LoadMem(asm.R8, asm.R7, FlowGen, asm.Word).WithSymbol("flags_done"),
+		asm.JNE.Imm(asm.R8, 0, "dispatch"),
 	)
+	// Generation 0: a connection opened while no generation was active.
+	emit(dispatchStat(DispatchUntracked)...)
+	emit(asm.Ja.Label(pass))
+	if in {
+		emit(asm.Mov.Reg(asm.R8, asm.R8).WithSymbol("pass_through"))
+		emit(dispatchStat(DispatchUntracked)...)
+		emit(asm.Ja.Label(pass))
+	}
 
 	// r8 = generation. Sample, then hand over.
 	emit(asm.Mov.Reg(asm.R8, asm.R8).WithSymbol("dispatch"))
@@ -461,6 +490,16 @@ func canarySample(l2 int32, in bool, dropped asm.Instructions) asm.Instructions 
 }
 
 // atomicOr is `*(u32 *)(dst + off) |= src` (see fetchAdd for the encoding).
+func atomicAnd(dst, src asm.Register, off int16) asm.Instruction {
+	return asm.Instruction{
+		OpCode:   asm.OpCode(asm.StXClass).SetMode(asm.AtomicMode).SetSize(asm.Word),
+		Dst:      dst,
+		Src:      src,
+		Offset:   off,
+		Constant: int64(asm.AndAtomic >> 8),
+	}
+}
+
 func atomicOr(dst, src asm.Register, off int16) asm.Instruction {
 	return asm.Instruction{
 		OpCode:   asm.OpCode(asm.StXClass).SetMode(asm.AtomicMode).SetSize(asm.Word),

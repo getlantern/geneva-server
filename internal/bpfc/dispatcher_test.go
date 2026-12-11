@@ -1,10 +1,13 @@
 package bpfc
 
 import (
+	"bytes"
 	"encoding/binary"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/ringbuf"
 	"github.com/getlantern/geneva/strategy"
 )
 
@@ -120,6 +123,26 @@ func (r *dispatchRig) flow(t *testing.T, client, server []byte, cport, sport uin
 	return binary.NativeEndian.Uint32(v[FlowGen:]), binary.NativeEndian.Uint32(v[FlowFlags:]), true
 }
 
+// age moves a flow's last packet back by d.
+func (r *dispatchRig) age(t *testing.T, client, server []byte, cport, sport uint16, d time.Duration) {
+	t.Helper()
+	k := make([]byte, FlowKeySize)
+	copy(k[0:4], client)
+	copy(k[4:8], server)
+	binary.BigEndian.PutUint16(k[8:], cport)
+	binary.BigEndian.PutUint16(k[10:], sport)
+	m := r.coll.Maps[string(FlowMap)]
+	v := make([]byte, FlowValueSize)
+	if err := m.Lookup(k, v); err != nil {
+		t.Fatal(err)
+	}
+	seen := binary.NativeEndian.Uint64(v[FlowLastSeen:])
+	binary.NativeEndian.PutUint64(v[FlowLastSeen:], seen-uint64(d))
+	if err := m.Put(k, v); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (r *dispatchRig) counters(t *testing.T, m MapRef, n int) []uint64 {
 	t.Helper()
 	var per [][]byte
@@ -167,20 +190,30 @@ func TestDispatcher(t *testing.T) {
 	const drop = uint32(VerdictDrop)
 	pass := uint32(VerdictPass & 0xffffffff)
 
-	// Nothing active: the SYN passes and no flow is recorded.
+	// Nothing active: the SYN passes and its connection is recorded as
+	// pass-through, so it stays untouched after an activation.
 	if got := r.run(t, pk["syn"], true); got != pass {
 		t.Fatalf("SYN with nothing active: verdict %#x", got)
 	}
-	if _, _, ok := r.flow(t, client, server, 40000, 443); ok {
-		t.Fatal("flow recorded with nothing active")
+	if gen, _, ok := r.flow(t, client, server, 40000, 443); !ok || gen != 0 {
+		t.Fatalf("SYN with nothing active: gen %d ok %v", gen, ok)
+	}
+	r.setActive(t, 1)
+	r.run(t, pk["syn"], true)
+	if gen, _, _ := r.flow(t, client, server, 40000, 443); gen != 0 {
+		t.Fatalf("SYN retransmitted across activation moved to generation %d", gen)
 	}
 	if got := r.run(t, pk["ack"], true); got != pass {
-		t.Fatalf("untracked ACK: verdict %#x", got)
+		t.Fatalf("pass-through flow: verdict %#x", got)
 	}
-
-	// Activation assigns the next connection.
-	r.setActive(t, 1)
-	if got := r.run(t, pk["syn"], true); got != pass {
+	// A SYN with another ISN does not replace a live entry...
+	r.run(t, withSeq(pk["syn"], 2000), true)
+	if gen, _, _ := r.flow(t, client, server, 40000, 443); gen != 0 {
+		t.Fatalf("SYN with a new ISN replaced a live entry: generation %d", gen)
+	}
+	// ...but does once the flow has been silent long enough.
+	r.age(t, client, server, 40000, 443, FlowReuseAfter+time.Second)
+	if got := r.run(t, withSeq(pk["syn"], 2000), true); got != pass {
 		t.Fatalf("SYN: verdict %#x", got)
 	}
 	gen, flags, ok := r.flow(t, client, server, 40000, 443)
@@ -203,55 +236,106 @@ func TestDispatcher(t *testing.T) {
 		t.Fatalf("other port: verdict %#x", got)
 	}
 
-	// A new active generation keeps the flow pinned, retransmitted SYN
-	// included; generation 2 has no program, so its flows pass.
+	// A new active generation keeps the flow pinned: a retransmitted SYN,
+	// and a SYN with another ISN on the live connection.
 	r.setActive(t, 2)
-	r.run(t, pk["syn"], true)
+	r.run(t, withSeq(pk["syn"], 2000), true)
+	r.run(t, withSeq(pk["syn"], 9999), true)
 	if gen, _, _ := r.flow(t, client, server, 40000, 443); gen != 1 {
-		t.Fatalf("retransmitted SYN moved the flow to generation %d", gen)
+		t.Fatalf("SYN moved the flow to generation %d", gen)
 	}
 	if got := r.run(t, pk["ack"], true); got != drop {
 		t.Fatalf("pinned flow: verdict %#x", got)
 	}
-	// A SYN with a new ISN is a new connection on the same tuple.
-	r.run(t, withSeq(pk["syn"], 9999), true)
-	if gen, _, _ := r.flow(t, client, server, 40000, 443); gen != 2 {
-		t.Fatalf("new SYN: generation %d", gen)
+
+	// An RST followed by more traffic was not a reset.
+	r.run(t, testPacket(t, "R", nil, nil), true)
+	if _, flags, _ := r.flow(t, client, server, 40000, 443); flags != FlowRST {
+		t.Fatalf("flags after RST %#x", flags)
 	}
-	if got := r.run(t, pk["ack"], true); got != pass {
-		t.Fatalf("flow of a generation without a program: verdict %#x", got)
+	r.run(t, reply(pk["ack"]), false)
+	if _, flags, _ := r.flow(t, client, server, 40000, 443); flags != 0 {
+		t.Fatalf("flags after traffic following an RST %#x", flags)
 	}
 
-	// Closing bits.
-	fin := testPacket(t, "FA", nil, nil)
-	r.run(t, fin, true)
+	// Closing bits, then a new connection on the tuple.
+	r.run(t, testPacket(t, "FA", nil, nil), true)
 	r.run(t, reply(testPacket(t, "R", nil, nil)), false)
 	if _, flags, _ := r.flow(t, client, server, 40000, 443); flags != FlowFINClient|FlowRST {
 		t.Fatalf("flags %#x", flags)
 	}
-	// A SYN after close opens a new connection even with the old ISN.
-	r.setActive(t, 1)
 	r.run(t, withSeq(pk["syn"], 9999), true)
-	if gen, flags, _ := r.flow(t, client, server, 40000, 443); gen != 1 || flags != 0 {
+	if gen, flags, _ := r.flow(t, client, server, 40000, 443); gen != 2 || flags != 0 {
 		t.Fatalf("SYN after close: gen %d flags %#x", gen, flags)
 	}
-	// Deactivation removes a stale entry on the next SYN.
+	// Generation 2 has no program, so its flows pass.
+	if got := r.run(t, pk["ack"], true); got != pass {
+		t.Fatalf("flow of a generation without a program: verdict %#x", got)
+	}
+	// With nothing active, a new connection after a close is pass-through.
 	r.setActive(t, 0)
+	r.run(t, reply(testPacket(t, "R", nil, nil)), false)
 	r.run(t, withSeq(pk["syn"], 5), true)
-	if _, _, ok := r.flow(t, client, server, 40000, 443); ok {
-		t.Fatal("SYN with nothing active kept the old entry")
+	if gen, _, ok := r.flow(t, client, server, 40000, 443); !ok || gen != 0 {
+		t.Fatalf("SYN after close with nothing active: gen %d ok %v", gen, ok)
+	}
+
+	// The canary ring holds the first sample of a tracked packet: the SYN
+	// that was assigned generation 1.
+	rd, err := ringbuf.NewReader(r.coll.Maps[string(CanaryMap)])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rd.Close() }()
+	rd.SetDeadline(time.Now().Add(time.Second))
+	rec, err := rd.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	syn := withSeq(pk["syn"], 2000)
+	n := binary.NativeEndian.Uint32(rec.RawSample[0:])
+	dir := binary.NativeEndian.Uint32(rec.RawSample[4:])
+	if int(n) != min(len(syn), CanarySampleBytes) || dir != 0 ||
+		!bytes.Equal(rec.RawSample[8:8+n], syn[:n]) {
+		t.Fatalf("canary sample: len %d dir %d % x", n, dir, rec.RawSample[8:8+n])
 	}
 
 	// Censor counts: every inbound packet on the port.
 	c := r.counters(t, CensorMap, NumCensorEvents)
-	want := map[int]uint64{CensorSYN: 6, CensorACKOnly: 4, CensorFIN: 1}
+	want := map[int]uint64{CensorSYN: 8, CensorACKOnly: 4, CensorFIN: 1, CensorRST: 1}
 	for ev := range NumCensorEvents {
 		if c[ev] != want[ev] {
 			t.Errorf("censor event %d: %d, want %d (all %v)", ev, c[ev], want[ev], c)
 		}
 	}
 	d := r.counters(t, DispatchMap, NumDispatchStats)
-	if d[DispatchAssigned] != 3 || d[DispatchNoProgram] != 4 || d[DispatchUntracked] != 1 {
+	if d[DispatchAssigned] != 2 || d[DispatchNoProgram] != 3 || d[DispatchUntracked] != 5 {
 		t.Errorf("dispatch counters %v", d)
+	}
+}
+
+// TestOutcomeCounts pins that a single output counts as tampered only when
+// its bytes differ from the input.
+func TestOutcomeCounts(t *testing.T) {
+	k := requireBPF(t)
+	pk := testPackets(t)
+	for _, tc := range []struct {
+		dna                 string
+		unchanged, tampered uint64
+	}{
+		// The inbound SYN matches nothing. The outbound ACK's flags are
+		// already A, so the first copy ends up identical.
+		{`[TCP:flags:A]-tamper{TCP:flags:replace:A}-| \/`, 2, 0},
+		{`[TCP:flags:A]-tamper{TCP:flags:replace:R}-| \/`, 1, 1},
+	} {
+		r := newDispatchRig(t, k, map[uint32]string{1: tc.dna})
+		r.setActive(t, 1)
+		r.run(t, pk["syn"], true)
+		r.run(t, reply(pk["ack"]), false)
+		s := r.counters(t, StatsMap, NumStats)
+		if s[StatUnchanged] != tc.unchanged || s[StatTampered] != tc.tampered {
+			t.Errorf("%s: unchanged %d tampered %d, want %d and %d", tc.dna,
+				s[StatUnchanged], s[StatTampered], tc.unchanged, tc.tampered)
+		}
 	}
 }

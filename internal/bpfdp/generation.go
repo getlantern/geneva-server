@@ -111,13 +111,21 @@ func (d *Datapath) Delays(id uint32) bool {
 // Remove unloads generation id and forgets every flow still assigned to
 // it, so a later generation reusing the ID never inherits them: their
 // packets pass unprocessed. The caller must have made another generation
-// (or none) active first.
+// (or none) active first. Removing an ID that is no longer loaded only
+// purges its flows, so a call whose purge failed can be retried.
 func (d *Datapath) Remove(id uint32) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	purge := func() error {
+		if _, err := d.purgeFlows(func(gen uint32) bool { return gen == id }); err != nil {
+			return fmt.Errorf("purge flows of generation %d: %w", id, err)
+		}
+		return nil
+	}
 	g := d.gens[id]
 	if g == nil {
-		return fmt.Errorf("generation %d is not loaded", id)
+		// Unloaded by an earlier call whose purge failed: finish it.
+		return purge()
 	}
 	active, err := d.activeLocked()
 	if err != nil {
@@ -140,10 +148,7 @@ func (d *Datapath) Remove(id uint32) error {
 	}
 	g.close()
 	delete(d.gens, id)
-	if _, err := d.purgeFlows(func(gen uint32) bool { return gen == id }); err != nil {
-		return fmt.Errorf("purge flows of generation %d: %w", id, err)
-	}
-	return nil
+	return purge()
 }
 
 func (d *Datapath) activeLocked() (uint32, error) {
