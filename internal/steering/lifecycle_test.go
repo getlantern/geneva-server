@@ -1217,25 +1217,63 @@ func TestRestartStateReadFailureKeepsState(t *testing.T) {
 	}
 }
 
-// TestFQOwnershipNamesInterface pins that fq ownership recorded for one
-// interface is never applied to another: a restart on a different
-// --iface quarantines the state instead of removing that interface's qdisc.
+// TestFQOwnershipNamesInterface pins that host ownership recorded for one
+// interface is never applied to another: a start on a different --iface
+// refuses and changes nothing, and the start with the right one resumes.
 func TestFQOwnershipNamesInterface(t *testing.T) {
 	h := newHarness(t)
 	h.host.preDisabled = true // no offload ownership, only fq
 	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
 	h.prepare(sleepy)
 	h.activate(sleepy)
-	if !h.host.fq {
-		t.Fatal("fq not installed")
+	id := h.id(sleepy)
+	h.dp.flows[id] = 1
+	before, err := os.ReadFile(h.state)
+	if err != nil {
+		t.Fatal(err)
 	}
+
+	flows := h.dp.flows
+	h.dp = newFakeDatapath()
+	h.dp.flows = flows
+	h.cfg.Datapath = h.dp
 	h.cfg.Iface = "eth1"
-	h.restart()
-	if !h.c.State().Unsafe || h.c.State().FQInstalled {
-		t.Fatalf("ownership of eth0's fq accepted on eth1: %+v", h.c.State())
+	h.c = New(h.cfg, nil)
+	if err := h.c.Start(context.Background()); err == nil {
+		t.Fatal("start accepted eth0's ownership on eth1")
 	}
-	if !h.host.fq {
-		t.Fatal("fq removed by a process configured for another interface")
+	if err := h.c.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(h.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) || h.dp.flows[id] != 1 || !h.host.fq {
+		t.Fatalf("mismatched start changed something: state equal %v flows %v fq %v",
+			string(after) == string(before), h.dp.flows, h.host.fq)
+	}
+	if matches, _ := filepath.Glob(h.state + ".quarantine-*"); len(matches) != 0 {
+		t.Fatalf("state quarantined: %v", matches)
+	}
+
+	// The right interface resumes ownership of the fq still installed, and
+	// gives it back once nothing needs it.
+	h.cfg.Iface = "eth0"
+	h.restart()
+	if !h.c.State().FQInstalled || h.dp.active != id {
+		t.Fatalf("ownership not resumed: %+v", h.c.State())
+	}
+	if err := h.c.DeactivateForNewConnections(context.Background(), sleepy.Identity()); err != nil {
+		t.Fatal(err)
+	}
+	delete(h.dp.flows, id)
+	if _, err := h.c.Drain(context.Background(), sleepy.Identity()); err != nil {
+		t.Fatal(err)
+	}
+	h.settle()
+	if h.host.fq {
+		t.Fatal("resumed fq ownership not given back")
 	}
 }
 

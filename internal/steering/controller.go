@@ -270,7 +270,8 @@ func New(cfg Config, log Logger) *Controller {
 // strategy the datapath rejects, is quarantined: the adapter starts with no
 // generations, reachable but unhealthy until an activation succeeds. An
 // operational failure to read the state or load a generation it names
-// (memory, permissions) changes nothing: the state file, the pinned flows
+// (memory, permissions), or a configured interface other than the one its
+// host settings belong to, changes nothing: the state file, the pinned flows
 // and the host settings it records stay as they are for a later start, and
 // Close leaves them too.
 func (c *Controller) Start(ctx context.Context) error {
@@ -1181,13 +1182,15 @@ func (c *Controller) loadLocked() (retErr error) {
 	if s.Version != persistedStateVersion {
 		return fmt.Errorf("unsupported adapter state version %d", s.Version)
 	}
+	// A configured interface other than the recorded owner's is a
+	// configuration error, not invalid state: nothing may change.
 	if s.Offloads != nil && s.Offloads.Interface != c.cfg.Iface {
-		return fmt.Errorf("persisted offload owner names %q, configured interface is %q", s.Offloads.Interface, c.cfg.Iface)
+		return &operationalError{err: fmt.Errorf("persisted offload owner names %q, configured interface is %q", s.Offloads.Interface, c.cfg.Iface)}
 	}
 	// Host ownership is kept even when the generations cannot be loaded, so
 	// startup restores what a previous process changed.
 	if s.FQ != "" && s.FQ != c.cfg.Iface {
-		return fmt.Errorf("persisted qdisc owner names %q, configured interface is %q", s.FQ, c.cfg.Iface)
+		return &operationalError{err: fmt.Errorf("persisted qdisc owner names %q, configured interface is %q", s.FQ, c.cfg.Iface)}
 	}
 	c.offloads, c.fq = s.Offloads, s.FQ != ""
 	if len(s.Generations) > c.cfg.MaxGenerations {
@@ -1271,9 +1274,10 @@ func (c *Controller) loadLocked() (retErr error) {
 	return nil
 }
 
-// operationalError is a failure to read durable state, or to load a
-// generation it names, that says nothing about the state: the same state
-// can load on a later start.
+// operationalError is a failure to read durable state, to load a
+// generation it names, or to match its host ownership to the
+// configuration, that says nothing about the state: the same state can
+// load on a later start.
 type operationalError struct{ err error }
 
 func (e *operationalError) Error() string { return e.err.Error() }
