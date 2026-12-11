@@ -259,3 +259,44 @@ func TestSleepSetsDeliveryTime(t *testing.T) {
 		t.Fatalf("delivery time %v ahead, want about 500ms", ahead)
 	}
 }
+
+// TestInboundOutputsKeepOrder pins that several inbound outputs all leave as
+// ingress clones, in the library's order, and the skb itself is dropped: the
+// skb would otherwise reach the stack ahead of the queued clones.
+func TestInboundOutputsKeepOrder(t *testing.T) {
+	k := requireBPF(t)
+	pkt := testPackets(t)["ack"]
+	const dna = `\/ [TCP:flags:A]-tamper{TCP:window:replace:1}-| [TCP:flags:A]-tamper{TCP:window:replace:2}-|`
+	inNetns(t, func() {
+		c := openCapture(t)
+		defer c.close()
+		s, err := strategy.ParseStrategy(dna)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tg := testTarget(true)
+		tg.Kernel = k
+		d, err := Compile(s.Inbound, tg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		coll := loadDirection(t, d, tg)
+		defer coll.Close()
+		c.drain(true)
+		ret, _ := runProgram(t, coll.Programs["geneva_gen"], pkt)
+		if ret != VerdictDrop {
+			t.Fatalf("verdict %#x, want drop", ret)
+		}
+		got := c.drain(true)
+		if len(got) != 2 {
+			t.Fatalf("%d outputs, want 2", len(got))
+		}
+		for i, g := range got {
+			ihl := int(g[0]&0xf) * 4
+			if w := int(g[ihl+14])<<8 | int(g[ihl+15]); w != i+1 {
+				t.Errorf("output %d has window %d, want %d", i, w, i+1)
+			}
+		}
+		compareOutputs(t, dna, "ack", true, got, libraryApply(t, s, pkt, strategy.DirectionInbound))
+	})
+}

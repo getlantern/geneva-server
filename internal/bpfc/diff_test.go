@@ -307,3 +307,46 @@ func TestAliasEquivalentNeedsDamage(t *testing.T) {
 		t.Fatal("a valid checksum excused for the library's tampered one")
 	}
 }
+
+// TestGSOAggregatePasses pins that a GSO aggregate, several wire segments in
+// one skb, passes untouched and counts as an error instead of being treated
+// as one packet.
+func TestGSOAggregatePasses(t *testing.T) {
+	k := requireBPF(t)
+	st, err := strategy.ParseStrategy(`[TCP:flags:A]-tamper{IP:ttl:replace:9}-| \/`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tg := testTarget(false)
+	tg.Kernel = k
+	d, err := Compile(st.Outbound, tg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll := loadDirection(t, d, tg)
+	defer coll.Close()
+	pkt := testPackets(t)["ack"]
+	frame := append([]byte{2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x08, 0x00}, pkt...)
+	ctx := make([]byte, 192) // struct __sk_buff
+	binary.NativeEndian.PutUint32(ctx[skbGSOSegs:], 2)
+	binary.NativeEndian.PutUint32(ctx[176:], 1448) // gso_size
+	out := make([]byte, 4096)
+	ret, err := coll.Programs["geneva_gen"].Run(&ebpf.RunOptions{Data: frame, DataOut: out, Context: ctx})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ret != uint32(VerdictPass&0xffffffff) || !bytes.Equal(out[14:14+len(pkt)], pkt) {
+		t.Fatalf("verdict %#x, packet changed: %v", ret, !bytes.Equal(out[14:14+len(pkt)], pkt))
+	}
+	var per [][]byte
+	if err := coll.Maps[string(StatsMap)].Lookup(uint32(0), &per); err != nil {
+		t.Fatal(err)
+	}
+	var errs uint64
+	for _, b := range per {
+		errs += binary.NativeEndian.Uint64(b[8*StatErrors:])
+	}
+	if errs != 1 {
+		t.Fatalf("errors %d, want 1", errs)
+	}
+}

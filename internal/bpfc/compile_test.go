@@ -2,6 +2,7 @@ package bpfc
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/getlantern/geneva"
@@ -90,6 +91,35 @@ func TestCompileRejectsTooManyBuffers(t *testing.T) {
 	}
 	_, err = Compile(st.Outbound, testTarget(false))
 	if !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("got %v, want ErrUnsupported", err)
+	}
+}
+
+func TestCompileRejectsTooManyOutputs(t *testing.T) {
+	// Each tree sends the original twice; the original needs no buffer, so
+	// only the output limit stops 33 of them.
+	var b strings.Builder
+	for range 33 {
+		b.WriteString(`[TCP:flags:A]-duplicate-| `)
+	}
+	b.WriteString(`\/`)
+	st, err := strategy.ParseStrategy(b.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Compile(st.Outbound, testTarget(false))
+	if !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "packets for one input") {
+		t.Fatalf("got %v, want the output limit", err)
+	}
+}
+
+func TestCompileRejectsOverflowingSleeps(t *testing.T) {
+	// Two sleeps whose sum overflows a signed duration.
+	st, err := strategy.ParseStrategy(`[TCP:flags:SA]-sleep{5000000000}(sleep{5000000000},)-| \/`)
+	if err != nil {
+		t.Skipf("library rejects the durations: %v", err)
+	}
+	if _, err := Compile(st.Outbound, testTarget(false)); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("got %v, want ErrUnsupported", err)
 	}
 }

@@ -1087,14 +1087,17 @@ func (r rt) writeOut() *Func {
 		Set(s, Param(1)),
 		Set(wl, r.get(s, sLen)),
 		Set(nl, Add(wl, Const(l2))),
-		// A failed write can leave the skb half rewritten.
-		r.mput(mDirty, Const(1)),
+		// Both helpers check and fail before they change the skb, so the skb
+		// is dirty only once one of them succeeded: a resize that succeeds
+		// followed by a failed store leaves it half rewritten.
 		If(Ne(nl, Ctx(skbLen, asm.Word)),
 			HelperTo(res, asm.FnSkbChangeTail, ArgCtx(), ArgVal(nl), ArgVal(Const(0))),
-			If(Ne(res, Const(0)), Fail())),
+			If(Ne(res, Const(0)), Fail()),
+			r.mput(mDirty, Const(1))),
 		HelperTo(res, asm.FnSkbStoreBytes, ArgCtx(), ArgVal(Const(l2)),
 			ArgPtr(r.pk(s, Const(0))), ArgSize(wl, 1, r.slotMax()), ArgVal(Const(flags))),
 		If(Ne(res, Const(0)), Fail()),
+		r.mput(mDirty, Const(1)),
 	}
 	if r.t.Ingress {
 		body = append(body,
@@ -1113,4 +1116,5 @@ const (
 	skbIfindex  = 40
 	skbTCIndex  = 44
 	skbTstamp   = 152
+	skbGSOSegs  = 164
 )

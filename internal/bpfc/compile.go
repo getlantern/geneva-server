@@ -134,6 +134,11 @@ func (c *compiler) entry(f strategy.Forest) (*Func, error) {
 
 	pass := Return(Const(VerdictPass))
 	body := []Stmt{
+		// A GSO aggregate stands for several wire segments; the strategy
+		// applies to segments, so an aggregate passes untouched. The
+		// controller lowers gso_max_segs so egress produces none; a veth
+		// peer can still deliver them on ingress.
+		If(Gt(Ctx(skbGSOSegs, asm.Word), Const(1)), c.stat(StatErrors, Const(1)), pass),
 		CallTo(lRes, fnLoad, boolConst(needFull)),
 		If(Ge(lRes, Const(ErrRuntime)), c.stat(StatErrors, Const(1)), pass),
 		c.stat(StatPacketsIn, Const(1)),
@@ -197,10 +202,6 @@ func (c *compiler) entry(f strategy.Forest) (*Func, error) {
 			return nil, fmt.Errorf("action tree %d: %w", i, err)
 		}
 		body = append(body, If(Ne(And(r.mget(mMatched), Const(1<<uint(i))), Const(0)), tree...))
-	}
-	if c.maxDelay > MaxDelay {
-		return nil, fmt.Errorf("%w: the strategy's sleeps can delay a packet %v (max %v, fq's default horizon)",
-			ErrUnsupported, c.maxDelay, MaxDelay)
 	}
 	if c.sends > MaxOutputs {
 		return nil, fmt.Errorf("%w: the strategy can emit %d packets for one input (max %d)",
@@ -270,7 +271,10 @@ const (
 )
 
 // emitFunc sends output j: every output but the last as a clone, the last
-// as the skb itself.
+// as the skb itself. Inbound, a clone redirected with BPF_F_INGRESS is
+// queued to the CPU's backlog while the skb itself goes up the stack at
+// once, ahead of it; so when there are several inbound outputs every one
+// is a clone, they arrive in order, and the skb is dropped.
 func (c *compiler) emitFunc() *Func {
 	r := c.rt
 	const (
@@ -283,13 +287,15 @@ func (c *compiler) emitFunc() *Func {
 		nLocals
 	)
 	flags := uint64(0)
+	lastStmt := Set(last, Bool(Eq(Add(j, Const(1)), r.mget(mNOut))))
 	if c.t.Ingress {
 		flags = bpfFIngress
+		lastStmt = Set(last, Bool(Eq(r.mget(mNOut), Const(1))))
 	}
 	body := []Stmt{
 		Set(j, Param(1)),
 		Set(s, Load8(r.mmAt(Add(Const(mOut), j)))),
-		Set(last, Bool(Eq(Add(j, Const(1)), r.mget(mNOut)))),
+		lastStmt,
 		c.stat(StatBytesOut, r.get(s, sLen)),
 		If(OrC(Ne(s, Const(slotOrig)), Ne(r.mget(mDirty), Const(0))),
 			CallTo(res, fnWriteOut, s),
@@ -368,6 +374,10 @@ func (c *compiler) eval(a actions.Action, work int32) ([]Stmt, error) {
 			return nil, fmt.Errorf("%w: sleep cannot delay inbound packets at TC ingress", ErrUnsupported)
 		}
 		c.delay = true
+		if a.Duration < 0 || a.Duration > MaxDelay-c.maxDelay {
+			return nil, fmt.Errorf("%w: the strategy's sleeps can delay a packet more than %v (fq's default horizon)",
+				ErrUnsupported, MaxDelay)
+		}
 		c.maxDelay += a.Duration
 		out := []Stmt{c.rt.mput(mDelay, Add(c.rt.mget(mDelay), Const(uint64(a.Duration/time.Nanosecond))))}
 		child, err := c.eval(a.Action, work)
