@@ -93,6 +93,15 @@ const (
 	dsFlowK  = -64  // flow key
 	dsFlowV  = -96  // flow value
 	dsSample = -232 // canary record
+	dsFib    = -320 // struct bpf_fib_lookup (64 bytes)
+)
+
+// bpf_fib_lookup results that mean the kernel delivers the packet locally:
+// the route is not unicast (a local address), or the device does not
+// forward at all.
+const (
+	fibNotForwarded = 4 // BPF_FIB_LKUP_RET_NOT_FWDED
+	fibFwdDisabled  = 5 // BPF_FIB_LKUP_RET_FWD_DISABLED
 )
 
 // Dispatcher builds the program attached at one hook. It passes the clones
@@ -329,8 +338,12 @@ func Dispatcher(c DispatcherConfig) (*ebpf.ProgramSpec, error) {
 			asm.LoadImm(asm.R1, int64(FlowReuseAfter), asm.DWord),
 			asm.JGT.Reg(asm.R0, asm.R1, "assign"),
 			asm.Ja.Label("tracked"),
-
-			asm.Mov.Imm(asm.R8, 0).WithSymbol("assign"),
+		)
+		// Only a connection to this host is assigned: on a host that
+		// forwards, a SYN for the same port bound elsewhere passes.
+		emit(localDestination("assign", pass)...)
+		emit(
+			asm.Mov.Imm(asm.R8, 0),
 			asm.StoreImm(asm.RFP, dsKey, 0, asm.Word),
 			asm.LoadMapPtr(asm.R1, 0).WithReference(string(ConfigMap)),
 			asm.Mov.Reg(asm.R2, asm.RFP),
@@ -350,9 +363,23 @@ func Dispatcher(c DispatcherConfig) (*ebpf.ProgramSpec, error) {
 			asm.Add.Imm(asm.R2, dsFlowK),
 			asm.Mov.Reg(asm.R3, asm.RFP),
 			asm.Add.Imm(asm.R3, dsFlowV),
+			// A first assignment only inserts: two copies of the SYN on
+			// two CPUs can both miss the entry, and across an activation
+			// they would pick different generations. The loser follows
+			// the winner's entry.
 			asm.Mov.Imm(asm.R4, 0), // BPF_ANY
-			asm.FnMapUpdateElem.Call(),
-			asm.JEq.Imm(asm.R8, 0, "pass_through"),
+			asm.JNE.Imm(asm.R7, 0, "update"),
+			asm.Mov.Imm(asm.R4, 1), // BPF_NOEXIST
+			asm.FnMapUpdateElem.Call().WithSymbol("update"),
+			asm.JEq.Imm(asm.R0, 0, "stored"),
+			asm.JNE.Imm(asm.R7, 0, pass),
+			asm.LoadMapPtr(asm.R1, 0).WithReference(string(FlowMap)),
+			asm.Mov.Reg(asm.R2, asm.RFP),
+			asm.Add.Imm(asm.R2, dsFlowK),
+			asm.FnMapLookupElem.Call(),
+			asm.Mov.Reg(asm.R7, asm.R0),
+			asm.Ja.Label("tracked"),
+			asm.JEq.Imm(asm.R8, 0, "pass_through").WithSymbol("stored"),
 		)
 		emit(dispatchStat(DispatchAssigned)...)
 		emit(asm.Ja.Label("dispatch"))
@@ -435,6 +462,44 @@ func Dispatcher(c DispatcherConfig) (*ebpf.ProgramSpec, error) {
 		Instructions: ins,
 		License:      "GPL",
 	}, nil
+}
+
+// localDestination jumps to notLocal unless the kernel delivers the packet
+// whose IPv4 and TCP headers are at dsHdr to this host. The first
+// instruction carries symbol. It clobbers r0-r5.
+func localDestination(symbol, notLocal string) asm.Instructions {
+	ins := asm.Instructions{asm.Mov.Imm(asm.R1, 0).WithSymbol(symbol)}
+	for i := int16(0); i < 64; i += 8 {
+		ins = append(ins, asm.StoreMem(asm.RFP, dsFib+i, asm.R1, asm.DWord))
+	}
+	return append(ins,
+		asm.StoreImm(asm.RFP, dsFib, 2, asm.Byte),   // family AF_INET
+		asm.StoreImm(asm.RFP, dsFib+1, 6, asm.Byte), // l4_protocol TCP
+		asm.LoadMem(asm.R1, asm.RFP, dsHdr+20, asm.Half),
+		asm.StoreMem(asm.RFP, dsFib+2, asm.R1, asm.Half), // sport
+		asm.LoadMem(asm.R1, asm.RFP, dsHdr+22, asm.Half),
+		asm.StoreMem(asm.RFP, dsFib+4, asm.R1, asm.Half), // dport
+		asm.LoadMem(asm.R1, asm.RFP, dsHdr+2, asm.Half),
+		asm.HostTo(asm.BE, asm.R1, asm.Half),
+		asm.StoreMem(asm.RFP, dsFib+6, asm.R1, asm.Half), // tot_len
+		asm.LoadMem(asm.R1, asm.R6, skbIfindex, asm.Word),
+		asm.StoreMem(asm.RFP, dsFib+8, asm.R1, asm.Word), // ifindex
+		asm.LoadMem(asm.R1, asm.RFP, dsHdr+1, asm.Byte),
+		asm.StoreMem(asm.RFP, dsFib+12, asm.R1, asm.Byte), // tos
+		asm.LoadMem(asm.R1, asm.RFP, dsHdr+12, asm.Word),
+		asm.StoreMem(asm.RFP, dsFib+16, asm.R1, asm.Word), // ipv4_src
+		asm.LoadMem(asm.R1, asm.RFP, dsHdr+16, asm.Word),
+		asm.StoreMem(asm.RFP, dsFib+32, asm.R1, asm.Word), // ipv4_dst
+		asm.Mov.Reg(asm.R1, asm.R6),
+		asm.Mov.Reg(asm.R2, asm.RFP),
+		asm.Add.Imm(asm.R2, dsFib),
+		asm.Mov.Imm(asm.R3, 64),
+		asm.Mov.Imm(asm.R4, 0),
+		asm.FnFibLookup.Call(),
+		asm.JEq.Imm(asm.R0, fibNotForwarded, symbol+"_local"),
+		asm.JNE.Imm(asm.R0, fibFwdDisabled, notLocal),
+		asm.Mov.Imm(asm.R0, 0).WithSymbol(symbol+"_local"),
+	)
 }
 
 // perCPUAdd adds one to counter i of a per-CPU array's single value. It

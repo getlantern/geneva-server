@@ -3,6 +3,8 @@ package bpfc
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -180,6 +182,12 @@ func withSeq(pkt []byte, seq uint32) []byte {
 
 func TestDispatcher(t *testing.T) {
 	k := requireBPF(t)
+	// In a fresh namespace 10.0.0.2 has no route, so the kernel would not
+	// forward the SYN: it counts as local.
+	inNetns(t, func() { testDispatcher(t, k) })
+}
+
+func testDispatcher(t *testing.T, k Kernel) {
 	pk := testPackets(t)
 	client, server := []byte{10, 0, 0, 1}, []byte{10, 0, 0, 2}
 	// Generation 1 drops what it matches in both directions, so a DROP
@@ -328,14 +336,46 @@ func TestOutcomeCounts(t *testing.T) {
 		{`[TCP:flags:A]-tamper{TCP:flags:replace:A}-| \/`, 2, 0},
 		{`[TCP:flags:A]-tamper{TCP:flags:replace:R}-| \/`, 1, 1},
 	} {
-		r := newDispatchRig(t, k, map[uint32]string{1: tc.dna})
+		inNetns(t, func() {
+			r := newDispatchRig(t, k, map[uint32]string{1: tc.dna})
+			r.setActive(t, 1)
+			r.run(t, pk["syn"], true)
+			r.run(t, reply(pk["ack"]), false)
+			s := r.counters(t, StatsMap, NumStats)
+			if s[StatUnchanged] != tc.unchanged || s[StatTampered] != tc.tampered {
+				t.Errorf("%s: unchanged %d tampered %d, want %d and %d", tc.dna,
+					s[StatUnchanged], s[StatTampered], tc.unchanged, tc.tampered)
+			}
+		})
+	}
+}
+
+// TestDispatcherSkipsForwardedSYN pins that on a host that forwards, a SYN
+// for the port addressed to another host is not assigned a generation.
+func TestDispatcherSkipsForwardedSYN(t *testing.T) {
+	k := requireBPF(t)
+	pk := testPackets(t)
+	client, server := []byte{10, 0, 0, 1}, []byte{10, 0, 0, 2}
+	inNetns(t, func() {
+		if err := os.WriteFile("/proc/sys/net/ipv4/conf/all/forwarding", []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// 10.0.0.2 is routed, not local: the SYN would be forwarded.
+		if out, err := exec.Command("ip", "route", "add", "10.0.0.0/24", "dev", "lo").CombinedOutput(); err != nil {
+			t.Fatalf("ip route: %v: %s", err, out)
+		}
+		r := newDispatchRig(t, k, map[uint32]string{1: `[TCP:flags:A]-drop-| \/`})
 		r.setActive(t, 1)
 		r.run(t, pk["syn"], true)
-		r.run(t, reply(pk["ack"]), false)
-		s := r.counters(t, StatsMap, NumStats)
-		if s[StatUnchanged] != tc.unchanged || s[StatTampered] != tc.tampered {
-			t.Errorf("%s: unchanged %d tampered %d, want %d and %d", tc.dna,
-				s[StatUnchanged], s[StatTampered], tc.unchanged, tc.tampered)
+		if _, _, ok := r.flow(t, client, server, 40000, 443); ok {
+			t.Fatal("forwarded SYN assigned")
 		}
-	}
+		if out, err := exec.Command("ip", "addr", "add", "10.0.0.2/32", "dev", "lo").CombinedOutput(); err != nil {
+			t.Fatalf("ip addr: %v: %s", err, out)
+		}
+		r.run(t, pk["syn"], true)
+		if gen, _, ok := r.flow(t, client, server, 40000, 443); !ok || gen != 1 {
+			t.Fatalf("local SYN: gen %d ok %v", gen, ok)
+		}
+	})
 }

@@ -49,6 +49,27 @@ func (f flow) live(idleAfter time.Duration) bool {
 	return true
 }
 
+func decodeFlow(val []byte, now uint64) flow {
+	seen := binary.NativeEndian.Uint64(val[bpfc.FlowLastSeen:])
+	var idle time.Duration
+	if now > seen {
+		idle = time.Duration(now - seen)
+	}
+	return flow{
+		gen:   binary.NativeEndian.Uint32(val[bpfc.FlowGen:]),
+		isn:   binary.NativeEndian.Uint32(val[bpfc.FlowISN:]),
+		flags: binary.NativeEndian.Uint32(val[bpfc.FlowFlags:]),
+		idle:  idle,
+	}
+}
+
+// ended reports whether a flow's connection is over.
+func (f flow) ended() bool {
+	return (f.closed() && f.idle >= ClosedGrace) ||
+		(f.flags != 0 && f.idle >= HalfClosedTimeout) ||
+		f.idle >= MaxIdle
+}
+
 func monotonicNow() (uint64, error) {
 	var ts unix.Timespec
 	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
@@ -67,18 +88,7 @@ func (d *Datapath) eachFlow(fn func(key []byte, f flow) error) error {
 	val := make([]byte, bpfc.FlowValueSize)
 	it := d.flows.Iterate()
 	for it.Next(&key, &val) {
-		seen := binary.NativeEndian.Uint64(val[bpfc.FlowLastSeen:])
-		var idle time.Duration
-		if now > seen {
-			idle = time.Duration(now - seen)
-		}
-		f := flow{
-			gen:   binary.NativeEndian.Uint32(val[bpfc.FlowGen:]),
-			isn:   binary.NativeEndian.Uint32(val[bpfc.FlowISN:]),
-			flags: binary.NativeEndian.Uint32(val[bpfc.FlowFlags:]),
-			idle:  idle,
-		}
-		if err := fn(key, f); err != nil {
+		if err := fn(key, decodeFlow(val, now)); err != nil {
 			return err
 		}
 	}
@@ -112,16 +122,17 @@ type staleFlow struct {
 }
 
 // purgeFlows deletes flows whose generation matches, and flows that ended.
-// A client can open a new connection on the same tuple while the scan
-// runs, and the dispatcher replaces the entry, so each entry is read again
-// and deleted only if it is still the connection the scan selected.
+// The dispatcher keeps updating entries while the scan runs: a connection
+// can resume, or a new one replace the entry on the same tuple. Each entry
+// is read again just before it is deleted and kept unless it is still the
+// same connection and still selected. Userspace cannot make the read and
+// the delete one operation, so a packet in between can still lose its
+// entry; its connection then passes unprocessed, never under another
+// generation.
 func (d *Datapath) purgeFlows(match func(gen uint32) bool) (int, error) {
 	var stale []staleFlow
 	err := d.eachFlow(func(key []byte, f flow) error {
-		ended := (f.closed() && f.idle >= ClosedGrace) ||
-			(f.flags != 0 && f.idle >= HalfClosedTimeout) ||
-			f.idle >= MaxIdle
-		if ended || match(f.gen) {
+		if f.ended() || match(f.gen) {
 			stale = append(stale, staleFlow{key: append([]byte(nil), key...), gen: f.gen, isn: f.isn})
 		}
 		return nil
@@ -129,6 +140,12 @@ func (d *Datapath) purgeFlows(match func(gen uint32) bool) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	return d.deleteStale(stale, match)
+}
+
+// deleteStale deletes the flows a scan selected that are still the same
+// connection and still selected.
+func (d *Datapath) deleteStale(stale []staleFlow, match func(gen uint32) bool) (int, error) {
 	n := 0
 	val := make([]byte, bpfc.FlowValueSize)
 	for _, sf := range stale {
@@ -139,8 +156,12 @@ func (d *Datapath) purgeFlows(match func(gen uint32) bool) (int, error) {
 		if err != nil {
 			return n, err
 		}
-		if binary.NativeEndian.Uint32(val[bpfc.FlowGen:]) != sf.gen ||
-			binary.NativeEndian.Uint32(val[bpfc.FlowISN:]) != sf.isn {
+		now, err := monotonicNow()
+		if err != nil {
+			return n, err
+		}
+		f := decodeFlow(val, now)
+		if f.gen != sf.gen || f.isn != sf.isn || (!f.ended() && !match(f.gen)) {
 			continue
 		}
 		err = d.flows.Delete(sf.key)
