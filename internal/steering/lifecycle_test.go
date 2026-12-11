@@ -1372,6 +1372,21 @@ func TestStartRereadsTheRoot(t *testing.T) {
 	}
 }
 
+// TestCloseRemovesFQ pins that a stop after a completed start removes the
+// fq the controller owns at once.
+func TestCloseRemovesFQ(t *testing.T) {
+	h := newHarness(t)
+	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
+	h.prepare(sleepy)
+	h.activate(sleepy)
+	if err := h.c.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if h.host.fq {
+		t.Fatal("fq kept after a stop")
+	}
+}
+
 // TestFQIsNeverPersisted pins that installing fq writes no state beyond
 // the activation's own, and that the state never names it.
 func TestFQIsNeverPersisted(t *testing.T) {

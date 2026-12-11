@@ -344,10 +344,12 @@ func (c *Controller) Start(ctx context.Context) error {
 
 // Close restores the NIC offloads the controller changed, removes the fq
 // root it or a previous process installed, and refuses lifecycle changes
-// from then on. The caller detaches the datapath first. After a Start that
-// failed for an operational reason it does nothing, and after any failed
-// Start it leaves fq: the packets in it may be a previous process's, and
-// the next start removes it once nothing sleeps.
+// from then on. The caller detaches the datapath first. After a Start
+// whose first read of the root qdisc failed, or that failed for an
+// operational reason loading the state, it does nothing. After any other
+// failed Start it tries to restore the offloads and leaves fq: the packets
+// in it may be a previous process's, and the next start removes it once
+// nothing sleeps.
 func (c *Controller) Close(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
