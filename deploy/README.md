@@ -58,9 +58,8 @@ RX checksum verification is left on, including on virtio NICs that report
 The offload changes are persisted in the adapter state before they are made.
 Both changes are undone once no active or draining generation needs them and no
 drained one has a connection left in the flow table, or at once when the
-sidecar stops. A
-generation stays draining until a drain call finds it empty; the sweep does not
-advance it. While the sidecar runs, `fq` is removed only by a reconciliation
+sidecar stops. A generation stays draining until a drain call finds it empty;
+the sweep does not advance it. While the sidecar runs, `fq` is removed only by a reconciliation
 (the 30-second sweep, or an activation or rollback that switches generation, a
 drain of a known generation, or GC) at least 10 seconds after one first found no
 generation needing it, for the packets it still holds. The state does not
@@ -71,9 +70,11 @@ offloads and `fq` belong to the interface, and a second sidecar on it would
 remove the first one's `fq`. A sidecar that cannot read the root qdisc, its
 state, or a generation the state names for an operational reason, or that is
 configured with another `--iface` than the one the state records the offloads
-for, refuses to start and leaves the offloads and `fq` for the next start. A
-sidecar with no strategy leaves the NIC alone, apart from removing an `fq` a
-previous sidecar left behind.
+for, refuses to start and leaves the offloads and `fq` for the next start. An
+`fq` left on an interface the sidecar is no longer configured with stays there;
+remove it with `tc qdisc del dev <iface> root handle 6e76:`. A sidecar with no
+strategy changes nothing on the NIC, apart from undoing what a previous sidecar
+left behind: the offloads its state records, and its `fq`.
 
 A generation that uses `sleep` sets each delayed packet's delivery time, which
 only the `fq` qdisc honours. While one is serving, the sidecar installs `fq` as
