@@ -11,7 +11,7 @@ equivalently protected management network.
   "adapter_protocol": 1,
   "technique": "geneva",
   "runtime_name": "geneva-engine",
-  "runtime_version": "0.0.4",
+  "runtime_version": "0.0.5",
   "schema_versions": [1],
   "max_live_generations": 3
 }
@@ -36,7 +36,7 @@ within the total cap.
 
 Mutation requests use the generic immutable artifact directly. Numeric kernel
 generation IDs are never caller-supplied; Geneva allocates and durably retains a
-one-to-one mapping from artifact identity to conntrack generation.
+one-to-one mapping from artifact identity to datapath generation.
 
 ```json
 {
@@ -47,7 +47,7 @@ one-to-one mapping from artifact identity to conntrack generation.
     "size": 123,
     "adapter_protocol": 1,
     "required_runtime_name": "geneva-engine",
-    "required_runtime_version": "0.0.4",
+    "required_runtime_version": "0.0.5",
     "schema_version": 1
   },
   "payload": "<base64 Geneva DNA>"
@@ -65,97 +65,80 @@ identity, is rejected.
 
 All mutations are `POST`; `descriptor` and `status` are `GET`.
 
-- `/v1/adapter/prepare` accepts an artifact, validates resource budgets, creates
-  its immutable engine, and durably allocates a private generation. While state
-  is quarantined, a generic Prepare is accepted only after a process-local exact
-  neutral-rules readback and fresh bounded full conntrack snapshot; proof
-  failure changes no engine, nft, or durable state and is retryable. Prepare can
-  establish the gate itself after a transient startup proof failure or after an
-  asynchronous integrity reconciliation has finished and verified inactivity.
-  The proof also reconstructs and verifies every retained live engine against
-  durable DNA. A monotonic process-local epoch invalidates it on every integrity
-  signal, including signals arriving before the repair guard exists.
+- `/v1/adapter/prepare` accepts an artifact, validates resource budgets,
+  compiles the strategy for both directions, loads the programs (the kernel
+  verifier runs here), installs them in the dispatchers' program arrays, and
+  durably allocates a private generation. A strategy the datapath cannot run
+  (inbound `sleep`, too many outputs for one packet) is rejected as an invalid
+  artifact. Prepare never assigns a connection.
 - `/v1/adapter/verify` accepts the same artifact and confirms its exact prepared
   identity, content, runtime, schema, and digest.
-- `/v1/adapter/activate-for-new-connections` accepts an artifact and assigns
-  only future TCP SYNs after its union rules are installed and verified.
+- `/v1/adapter/activate-for-new-connections` accepts a prepared artifact and
+  makes its generation the one the inbound dispatcher assigns to new TCP
+  connections, from the next client SYN on.
 - `/v1/adapter/deactivate-for-new-connections` accepts an `ArtifactIdentity`.
   A delayed request for an identity which is no longer active is an idempotent
   no-op; it cannot deactivate a later artifact.
 - `GET /v1/adapter/status` returns generic `active`, `prepared`, and `draining`
-  identity lists. Draining entries contain bounded authoritative conntrack
-  counts. Raw DNA and private numeric generations are absent.
+  identity lists. Draining entries contain the connection counts read from the
+  flow table. Raw DNA and private numeric generations are absent.
   `activity` carries, for every active or draining artifact, its cumulative
   `packets_in`, `bytes_in` and per-outcome counts (`unchanged`, `dropped`,
   `tampered`, `expanded`, `errors`). Counters only grow within one opaque
   `lineage`; a new lineage for the same identity means they restarted from
   zero (process restart, or the artifact was collected and staged again).
-  `steering` reports the TCP `port` whose traffic is intercepted and whether
-  steering is `active`, so a control plane can detect a port that is not the
-  proxy's listener.
+  `steering` reports the TCP `port` the datapath acts on and whether a
+  generation is serving (`active`), so a control plane can detect a port that
+  is not the proxy's listener.
 - `/v1/adapter/drain` accepts an identity and returns `complete` plus
-  `remaining_connections` from one controller-deadline-bounded count.
+  `remaining_connections`: its generation's connections that are still live
+  (not reset, not closed by both sides, not idle past `--drain-idle-timeout`).
+  A drain that completes moves the generation out of `draining`.
 - `/v1/adapter/garbage-collect` accepts `{"keep":[<identity>, ...]}`. Active,
-  draining, and explicitly kept artifacts survive. Only GC deletes an identity
-  mapping and permits its private generation ID to be reused.
+  draining, and explicitly kept artifacts survive; a collected generation with
+  live connections is refused. Collection unloads its programs and deletes its
+  remaining flow entries. Only GC deletes an identity mapping and permits its
+  private generation ID to be reused.
 - `/v1/adapter/rollback` accepts the complete previous-known-good artifact. It
-  can restage a retained drained artifact or recreate a GC'd artifact, is stable
-  on retry, and remains an identity-fenced fallback after an integrity latch. A
-  newer desired artifact may instead recover through the verified-neutral
-  `Prepare` → `Verify` → `ActivateForNewConnections` path described below.
-  Before allocating a private ID for an absent artifact, rollback takes one
-  bounded full conntrack snapshot and selects only an ID authoritatively proven
-  to have zero flows. Snapshot failure rejects it without preparing or steering.
+  can reactivate a retained artifact or prepare a GC'd one again under the
+  lowest free ID, is stable on retry, and also clears an unsafe latch.
 
 Lifecycle mutation, status, drain, and garbage-collection handlers combine
-request cancellation with a 30-second timeout. Every
-conntrack dump has a shorter controller-owned hard deadline as well, including
-startup reconstruction and internal callers.
+request cancellation with a 30-second timeout.
 
 ## Ordering and crash safety
 
-Activation first durably records reconstructable engine intent, then installs
-and verifies the complete union of live generation scopes while the prior SYN
-assignment remains unchanged, then atomically flips only the new-SYN assignment.
-No generation can be assigned before its engine and queue rules exist.
+Activation durably records the new intent first, then makes the host settings
+the serving generations need (NIC offloads and `gso_max_segs` down, `fq` for a
+generation that sleeps), then switches new connections with a single map
+update. If either step fails, the previous intent is restored and persisted.
+Assignment happens in the inbound dispatcher in the same program run that
+reads the active generation, so no connection is assigned to a generation
+whose programs are not loaded, and a connection never changes generation.
 
-First activation installs a temporary neutral new-SYN boundary and neutralizes
-all relevant unowned conntracks before the flip. Every restart which observes a
-durable active artifact repeats that neutral boundary and sweep before restoring
-assignment. The restart has no intermediate unassigned transaction: the first
-transaction already contains the complete live union, and the next transaction
-changes it directly from neutral assignment to active assignment. This covers
-crashes immediately after intent persistence and keeps
-pre-existing established or half-open SYN-retransmit flows outside a newly
-widened scope. Existing Geneva-marked live flows retain their generation.
+Connections that predate a generation's activation have no flow entry and
+pass unprocessed, so a newly activated strategy cannot widen onto them. A
+client SYN retransmission with the same ISN keeps the generation it was first
+given, also across an activation in between.
 
-State v2 durably stores the complete immutable artifact metadata, including the
+State durably stores the complete immutable artifact metadata, including the
 adapter protocol, schema, and exact required runtime name/version. Restart
-reconstructs each artifact and validates it against the installed descriptor
-before loading any engine or assignment. Metadata-less v1, incompatible, or
-corrupt state is durably renamed to a quarantine file; the adapter remains
-reachable but inactive, unsafe, and unhealthy. A newer desired artifact can
-remediate through the generic t8 sequence `Prepare` → `Verify` →
-`ActivateForNewConnections`; a previous-known-good fallback may still use
-`Rollback`. Prepare and Verify do not clear unsafe health. Only successful safe
-activation clears the latch. The verified-neutral permission is never persisted
-or trusted across restart: each process re-reads exact kernel state and takes a
-fresh bounded namespace snapshot. Live orphan generation IDs remain reserved
-and unruled until a later authoritative zero count.
+recompiles each artifact, validates it against the installed descriptor, and
+restores the active generation before attaching. The flow table is pinned
+under `--bpffs-dir`, so connections keep their generation across the restart;
+while no process is running nothing is attached and traffic passes untouched.
+Incompatible or corrupt state is durably renamed to a quarantine file; the
+adapter remains reachable but inactive, unsafe, and unhealthy. The generic
+sequence `Prepare` → `Verify` → `ActivateForNewConnections` (or `Rollback`)
+recovers it; Prepare and Verify do not clear unsafe health, only a successful
+activation does.
 
 State replacement requires temporary-file sync, atomic rename, and containing-
-directory sync. A file or directory sync failure is integrity-fatal and cannot
-authorize a kernel transition. Authoritative production rejects an empty
-`--adapter-state-file`. Fatal integrity paths exit nonzero so the shipped
-`Restart=on-failure` service restarts and reconciles; ordinary SIGTERM exits
-cleanly after rules are removed while NFQUEUE ownership is still held.
-
-Ambiguous nft command results are read back against the complete desired table.
-If installation, deactivation, or compensation cannot be confirmed, Geneva
-latches unsafe, removes new-SYN assignment or the table, and terminates rather
-than continuing with uncertain steering. Integrity notification on the verdict
-path only atomically latches and schedules this bounded reconciliation; packet
-acceptance never waits for the lifecycle mutex or a conntrack dump.
+directory sync. A failure there is fatal: the process refuses further
+mutations and exits nonzero so the shipped `Restart=on-failure` service
+restarts and reloads the last durable state. Authoritative production rejects
+an empty `--adapter-state-file`. SIGTERM exits cleanly after detaching and
+restoring the host settings.
 
 Normal provisioned production starts inactive and is activated solely through
 v1 desired state.
