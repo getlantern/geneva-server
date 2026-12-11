@@ -14,6 +14,7 @@ import (
 	"github.com/getlantern/geneva/strategy"
 
 	"github.com/getlantern/geneva-server/internal/adapter"
+	"github.com/getlantern/geneva-server/internal/bpfc"
 	"github.com/getlantern/geneva-server/internal/bpfdp"
 	"github.com/getlantern/geneva-server/internal/engine"
 	"github.com/getlantern/geneva-server/internal/netdev"
@@ -230,12 +231,14 @@ type harness struct {
 	cfg   Config
 	c     *Controller
 	fatal chan error
+	clock time.Time
 }
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	h := &harness{t: t, dp: newFakeDatapath(), host: &fakeHost{}, state: filepath.Join(t.TempDir(), "state.json"), fatal: make(chan error, 4)}
-	h.cfg = Config{StateFile: h.state, Datapath: h.dp, Fatal: func(err error) { h.fatal <- err }}
+	h.clock = time.Unix(1_800_000_000, 0)
+	h.cfg = Config{StateFile: h.state, Datapath: h.dp, Fatal: func(err error) { h.fatal <- err }, Now: func() time.Time { return h.clock }}
 	h.host.configure(&h.cfg)
 	h.start()
 	return h
@@ -260,6 +263,16 @@ func (h *harness) restart() {
 	h.dp.flows = flows
 	h.cfg.Datapath = h.dp
 	h.start()
+}
+
+// settle lets the longest packet delay pass and runs a sweep, as the
+// periodic one would: fq that is no longer needed goes then.
+func (h *harness) settle() {
+	h.t.Helper()
+	h.clock = h.clock.Add(bpfc.MaxDelay)
+	if _, err := h.c.Sweep(context.Background()); err != nil {
+		h.t.Fatal(err)
+	}
 }
 
 func (h *harness) prepare(a adapter.Artifact) {
@@ -845,6 +858,7 @@ func TestIdleFlowsKeepHostSettings(t *testing.T) {
 	if err := h.c.GarbageCollect(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
+	h.settle()
 	if h.host.offloadsOff || h.host.fq {
 		t.Fatalf("host settings kept after GC: offloads off %v fq %v", h.host.offloadsOff, h.host.fq)
 	}
@@ -915,6 +929,18 @@ func TestSleepingGenerationOwnsFQ(t *testing.T) {
 	if err := h.c.GarbageCollect(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
+	// Packets the generation delayed may still wait in fq.
+	if !h.host.fq {
+		t.Fatal("fq removed before its delayed packets could leave")
+	}
+	h.clock = h.clock.Add(bpfc.MaxDelay - time.Second)
+	if _, err := h.c.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !h.host.fq {
+		t.Fatal("fq removed within the longest delay")
+	}
+	h.settle()
 	if h.host.fq || h.c.State().FQInstalled {
 		t.Fatal("fq kept after the sleeping generation went")
 	}
@@ -1111,6 +1137,10 @@ func TestCloseFencesDrain(t *testing.T) {
 	if _, err := h.c.Drain(ctx, one.Identity()); err == nil {
 		t.Fatal("drain accepted after close")
 	}
+	h.dp.closing[h.id(one)] = 1
+	if n, err := h.c.Sweep(ctx); err != nil || n != 0 || h.dp.closing[h.id(one)] != 1 {
+		t.Fatalf("sweep after close: %d, %v; flows %v", n, err, h.dp.closing)
+	}
 	after, err := os.ReadFile(h.state)
 	if err != nil {
 		t.Fatal(err)
@@ -1158,8 +1188,31 @@ func TestResetFlowsKeepHostSettings(t *testing.T) {
 	if n, err := h.c.Sweep(ctx); err != nil || n != 1 {
 		t.Fatalf("sweep: %d, %v", n, err)
 	}
-	if h.host.offloadsOff || h.host.fq || h.c.State().Steering {
-		t.Fatalf("host settings kept after the last flow left: offloads off %v fq %v steering %v",
-			h.host.offloadsOff, h.host.fq, h.c.State().Steering)
+	if h.host.offloadsOff || h.c.State().Steering {
+		t.Fatalf("offloads kept after the last flow left: offloads off %v steering %v",
+			h.host.offloadsOff, h.c.State().Steering)
+	}
+	h.settle()
+	if h.host.fq {
+		t.Fatal("fq kept after the longest delay")
+	}
+}
+
+// TestRestartStateReadFailureKeepsState pins that state that cannot be
+// read is an operational failure, not corrupt state: it is not quarantined.
+func TestRestartStateReadFailureKeepsState(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.StateFile = t.TempDir() // a directory: open succeeds, read fails
+	h.dp = newFakeDatapath()
+	h.cfg.Datapath = h.dp
+	h.c = New(h.cfg, nil)
+	if err := h.c.Start(context.Background()); err == nil {
+		t.Fatal("start succeeded with unreadable state")
+	}
+	if matches, _ := filepath.Glob(h.cfg.StateFile + ".quarantine-*"); len(matches) != 0 {
+		t.Fatalf("unreadable state quarantined: %v", matches)
+	}
+	if h.dp.attached {
+		t.Fatal("datapath attached after a failed start")
 	}
 }

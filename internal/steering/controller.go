@@ -95,6 +95,8 @@ type Config struct {
 	HonoursDelay func(iface string) (bool, error)
 	InstallFQ    func(iface string) error
 	RestoreFQ    func(iface string) error
+	// Now is the clock; it defaults to time.Now.
+	Now func() time.Time
 	// Fatal is called when durable state can no longer be written.
 	Fatal func(error)
 }
@@ -192,6 +194,9 @@ type Controller struct {
 	// delays them, could still receive them.
 	hostSteering bool
 	hostDelays   bool
+	// fqUnneededSince is when reconciliation first found fq owned and no
+	// generation that delays; zero while one does.
+	fqUnneededSince time.Time
 	// closed fences lifecycle mutations once shutdown restored the host.
 	closed bool
 	swaps  uint64
@@ -244,6 +249,9 @@ func New(cfg Config, log Logger) *Controller {
 	}
 	if cfg.RestoreFQ == nil {
 		cfg.RestoreFQ = bpfdp.RestoreFQ
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
 	}
 	var raw [8]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -668,10 +676,14 @@ func (c *Controller) Drain(ctx context.Context, identity adapter.ArtifactIdentit
 
 // Sweep deletes the flow table entries of ended connections and of
 // unloaded generations, and restores the host settings once no generation
-// that needs them has a flow left.
+// that needs them has a flow left (fq bpfc.MaxDelay after that).
 func (c *Controller) Sweep(ctx context.Context) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// After shutdown began the datapath may be closed.
+	if c.closed || ctx.Err() != nil {
+		return 0, nil
+	}
 	n, err := c.dp.Sweep()
 	if err != nil {
 		return n, fmt.Errorf("sweep flow table: %w", err)
@@ -927,9 +939,18 @@ func (c *Controller) applyHostLocked(ctx context.Context, gens []*generationStat
 		errs = append(errs, c.restoreOffloads(ctx))
 	}
 	c.hostDelays = c.delaysLocked(gens)
-	if c.hostDelays {
+	switch {
+	case c.hostDelays:
+		c.fqUnneededSince = time.Time{}
 		errs = append(errs, c.ensureFQLocked())
-	} else {
+	case !c.fq:
+	case c.fqUnneededSince.IsZero():
+		// fq frees the packets it still holds when it is removed, and a
+		// generation's last flow entry can go (evicted, collected) while
+		// its delayed packets wait: fq stays for the longest delay, and a
+		// later sweep removes it.
+		c.fqUnneededSince = c.cfg.Now()
+	case c.cfg.Now().Sub(c.fqUnneededSince) >= bpfc.MaxDelay:
 		errs = append(errs, c.restoreFQLocked())
 	}
 	return errors.Join(errs...)

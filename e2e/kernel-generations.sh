@@ -235,7 +235,19 @@ awk -v c="$connect" 'BEGIN { exit !(c >= 0.3) }'
 api /v1/adapter/deactivate-for-new-connections "$identity_three" >/dev/null
 drain_complete "$identity_three"
 api /v1/adapter/garbage-collect "$(jq -cn --argjson one "$identity_one" '{keep:[$one]}')" >/dev/null
-[[ "$("${COMPOSE[@]}" exec -T probe tc -j qdisc show dev eth0 | jq -r '[.[] | select(.root == true) | .kind] | first')" != fq ]]
+# fq outlives the generation by the longest delay, so packets it still holds
+# can leave; the periodic sweep after that removes it.
+fq_gone=0
+for _ in $(seq 60); do
+  root=$("${COMPOSE[@]}" exec -T probe tc -j qdisc show dev eth0 | jq -r '[.[] | select(.root == true) | .kind] | first')
+  echo "kernel-gate: $(date +%T) root qdisc $root"
+  if [[ "$root" != fq ]]; then
+    fq_gone=1
+    break
+  fi
+  sleep 1
+done
+[[ $fq_gone -eq 1 ]]
 activate "$one"
 
 echo 'kernel-gate: a second process cannot take the bpffs directory'
