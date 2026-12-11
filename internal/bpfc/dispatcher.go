@@ -338,8 +338,9 @@ func Dispatcher(c DispatcherConfig) (*ebpf.ProgramSpec, error) {
 			asm.FnKtimeGetNs.Call(),
 			asm.LoadMem(asm.R1, asm.R7, FlowLastSeen, asm.DWord),
 			asm.Sub.Reg(asm.R0, asm.R1),
+			// Signed: another CPU can store a time later than ours.
 			asm.LoadImm(asm.R1, int64(FlowReuseAfter), asm.DWord),
-			asm.JGT.Reg(asm.R0, asm.R1, "assign"),
+			asm.JSGT.Reg(asm.R0, asm.R1, "assign"),
 			asm.Ja.Label("tracked"),
 		)
 		// Only a connection to this host is assigned: on a host that
@@ -366,7 +367,11 @@ func Dispatcher(c DispatcherConfig) (*ebpf.ProgramSpec, error) {
 			// generations. Only one claims the entry: a first assignment
 			// only inserts, and a replacement swaps generation and ISN only
 			// if they are still the ones it decided on. The loser follows
-			// the winner's entry.
+			// the winner's entry. A replacement clears the flags and
+			// refreshes the time first, so a third SYN never sees the new
+			// generation with the old connection's end and replaces it
+			// again; if the swap fails, the entry was just claimed and
+			// needed the same.
 			asm.JNE.Imm(asm.R7, 0, "replace"),
 			asm.LoadMapPtr(asm.R1, 0).WithReference(string(FlowMap)),
 			asm.Mov.Reg(asm.R2, asm.RFP),
@@ -377,14 +382,14 @@ func Dispatcher(c DispatcherConfig) (*ebpf.ProgramSpec, error) {
 			asm.FnMapUpdateElem.Call(),
 			asm.JEq.Imm(asm.R0, 0, "stored"),
 			asm.Ja.Label("relookup"),
-			asm.LoadMem(asm.R0, asm.RFP, dsOld, asm.DWord).WithSymbol("replace"),
+			asm.StoreImm(asm.R7, FlowFlags, 0, asm.Word).WithSymbol("replace"),
+			asm.LoadMem(asm.R1, asm.RFP, dsFlowV+FlowLastSeen, asm.DWord),
+			asm.StoreMem(asm.R7, FlowLastSeen, asm.R1, asm.DWord),
+			asm.LoadMem(asm.R0, asm.RFP, dsOld, asm.DWord),
 			asm.LoadMem(asm.R1, asm.RFP, dsFlowV+FlowGen, asm.DWord),
 			atomicCmpXchg64(asm.R7, asm.R1, FlowGen),
 			asm.LoadMem(asm.R1, asm.RFP, dsOld, asm.DWord),
 			asm.JNE.Reg(asm.R0, asm.R1, "relookup"),
-			asm.StoreImm(asm.R7, FlowFlags, 0, asm.Word),
-			asm.FnKtimeGetNs.Call(),
-			asm.StoreMem(asm.R7, FlowLastSeen, asm.R0, asm.DWord),
 			asm.Ja.Label("stored"),
 			asm.LoadMapPtr(asm.R1, 0).WithReference(string(FlowMap)).WithSymbol("relookup"),
 			asm.Mov.Reg(asm.R2, asm.RFP),
