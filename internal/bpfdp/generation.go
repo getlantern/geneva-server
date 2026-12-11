@@ -7,6 +7,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/getlantern/geneva/strategy"
+	"golang.org/x/sys/unix"
 
 	"github.com/getlantern/geneva-server/internal/bpfc"
 )
@@ -30,14 +31,14 @@ func (g *generation) close() {
 	}
 }
 
-// Load compiles a strategy and loads it as generation id, ready to be
-// tail-called by the dispatchers. Loading is where the verifier accepts or
-// rejects it. It does not change which generation new connections get.
 // ErrRejected marks a strategy the datapath will never load: the compiler or
 // the verifier refuses it. Any other Load error is operational (memory,
 // permissions) and may not recur.
 var ErrRejected = errors.New("strategy rejected by the datapath")
 
+// Load compiles a strategy and loads it as generation id, ready to be
+// tail-called by the dispatchers. Loading is where the verifier accepts or
+// rejects it. It does not change which generation new connections get.
 func (d *Datapath) Load(id uint32, s *strategy.Strategy) (retErr error) {
 	if id == 0 || id > bpfc.MaxGeneration {
 		return fmt.Errorf("generation %d out of range 1..%d", id, bpfc.MaxGeneration)
@@ -87,8 +88,7 @@ func (d *Datapath) Load(id uint32, s *strategy.Strategy) (retErr error) {
 			string(bpfc.StatsMap): g.stats[i],
 		})
 		if err != nil {
-			var ve *ebpf.VerifierError
-			if errors.As(err, &ve) {
+			if rejectedByVerifier(err) {
 				err = fmt.Errorf("%w: %w", ErrRejected, err)
 			}
 			return fmt.Errorf("generation %d %s: %w", id, dirName(t.Ingress), err)
@@ -106,6 +106,20 @@ func (d *Datapath) Load(id uint32, s *strategy.Strategy) (retErr error) {
 	}
 	d.gens[id] = g
 	return nil
+}
+
+// rejectedByVerifier reports whether a program load failed because the
+// verifier refused the program, which it does again on every load. The
+// verifier refuses with EACCES or EINVAL, or E2BIG past its complexity
+// limit, and leaves a log. A load that failed for want of memory or
+// permission comes back as a VerifierError too, without a log or with
+// another errno.
+func rejectedByVerifier(err error) bool {
+	var ve *ebpf.VerifierError
+	if !errors.As(err, &ve) || len(ve.Log) == 0 {
+		return false
+	}
+	return errors.Is(err, unix.EACCES) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.E2BIG)
 }
 
 // Delays reports whether generation id holds outbound packets back, which
