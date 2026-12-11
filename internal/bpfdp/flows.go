@@ -78,12 +78,37 @@ func monotonicNow() (uint64, error) {
 	return uint64(ts.Nano()), nil
 }
 
-// eachFlow calls fn for every flow table entry.
+// eachFlow calls fn for every flow table entry, using batched lookups when
+// supported and falling back to per-entry iteration.
 func (d *Datapath) eachFlow(fn func(key []byte, f flow) error) error {
 	now, err := monotonicNow()
 	if err != nil {
 		return err
 	}
+	const batchSize = 1024
+	keys := make([][bpfc.FlowKeySize]byte, batchSize)
+	vals := make([][bpfc.FlowValueSize]byte, batchSize)
+	var cursor ebpf.MapBatchCursor
+	for {
+		n, err := d.flows.BatchLookup(&cursor, keys, vals, nil)
+		if errors.Is(err, ebpf.ErrNotSupported) || errors.Is(err, unix.ENOSPC) {
+			return d.eachFlowIter(now, fn)
+		}
+		for i := range n {
+			if cerr := fn(keys[i][:], decodeFlow(vals[i][:], now)); cerr != nil {
+				return cerr
+			}
+		}
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (d *Datapath) eachFlowIter(now uint64, fn func(key []byte, f flow) error) error {
 	key := make([]byte, bpfc.FlowKeySize)
 	val := make([]byte, bpfc.FlowValueSize)
 	it := d.flows.Iterate()
@@ -95,39 +120,61 @@ func (d *Datapath) eachFlow(fn func(key []byte, f flow) error) error {
 	return it.Err()
 }
 
-// FlowCounts counts each generation's live flows. Pass-through flows
-// (generation 0) are not counted.
-func (d *Datapath) FlowCounts(idleAfter time.Duration) (map[uint32]int, error) {
-	counts := map[uint32]int{}
-	err := d.eachFlow(func(_ []byte, f flow) error {
-		if f.gen != 0 && f.live(idleAfter) {
-			counts[f.gen]++
+// FlowStats counts each generation's live flows and total retained entries
+// in a single scan of the flow table. Pass-through flows (generation 0) are
+// excluded.
+func (d *Datapath) FlowStats(idleAfter time.Duration) (live, retained map[uint32]int, err error) {
+	live = map[uint32]int{}
+	retained = map[uint32]int{}
+	err = d.eachFlow(func(_ []byte, f flow) error {
+		if f.gen == 0 {
+			return nil
+		}
+		retained[f.gen]++
+		if f.live(idleAfter) {
+			live[f.gen]++
 		}
 		return nil
 	})
-	return counts, err
+	return live, retained, err
+}
+
+// FlowCounts counts each generation's live flows. Pass-through flows
+// (generation 0) are not counted.
+func (d *Datapath) FlowCounts(idleAfter time.Duration) (map[uint32]int, error) {
+	live, _, err := d.FlowStats(idleAfter)
+	return live, err
 }
 
 // Retained counts each generation's flow table entries, those of ended
 // connections the sweep has not deleted yet included: the dispatchers run
 // a generation for every packet that finds an entry.
 func (d *Datapath) Retained() (map[uint32]int, error) {
-	counts := map[uint32]int{}
-	err := d.eachFlow(func(_ []byte, f flow) error {
-		if f.gen != 0 {
-			counts[f.gen]++
-		}
-		return nil
-	})
-	return counts, err
+	_, retained, err := d.FlowStats(0)
+	return retained, err
+}
+
+func (d *Datapath) isLoaded(gen uint32) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.gens[gen] != nil
 }
 
 // Sweep deletes flows that ended, and flows of generations that are not
-// loaded. It returns how many it deleted.
+// loaded. It runs without holding d.mu across the map scan.
 func (d *Datapath) Sweep() (int, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.purgeFlows(func(gen uint32) bool { return gen != 0 && d.gens[gen] == nil })
+	loaded := make(map[uint32]bool, len(d.gens))
+	for id := range d.gens {
+		loaded[id] = true
+	}
+	d.mu.Unlock()
+	// Snapshot avoids locking per entry during the scan; deleteStale
+	// rechecks d.isLoaded before deleting so a concurrent Load is safe.
+	return d.purgeFlows(
+		func(gen uint32) bool { return gen != 0 && !loaded[gen] },
+		func(gen uint32) bool { return gen != 0 && !d.isLoaded(gen) },
+	)
 }
 
 type staleFlow struct {
@@ -136,17 +183,17 @@ type staleFlow struct {
 }
 
 // purgeFlows deletes flows whose generation matches, and flows that ended.
-// The dispatcher keeps updating entries while the scan runs: a connection
-// can resume, or a new one replace the entry on the same tuple. Each entry
-// is read again just before it is deleted and kept unless it is still the
-// same connection and still selected. Userspace cannot make the read and
-// the delete one operation, so a packet in between can still lose its
-// entry; its connection then passes unprocessed, never under another
-// generation.
-func (d *Datapath) purgeFlows(match func(gen uint32) bool) (int, error) {
+// scanMatch runs during the initial scan; confirmMatch (when non-nil)
+// rechecks before deletion. Each entry is read again just before it is
+// deleted and kept unless it is still the same connection and still
+// selected.
+func (d *Datapath) purgeFlows(scanMatch, confirmMatch func(gen uint32) bool) (int, error) {
+	if confirmMatch == nil {
+		confirmMatch = scanMatch
+	}
 	var stale []staleFlow
 	err := d.eachFlow(func(key []byte, f flow) error {
-		if f.ended() || match(f.gen) {
+		if f.ended() || scanMatch(f.gen) {
 			stale = append(stale, staleFlow{key: append([]byte(nil), key...), gen: f.gen, isn: f.isn})
 		}
 		return nil
@@ -154,12 +201,19 @@ func (d *Datapath) purgeFlows(match func(gen uint32) bool) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return d.deleteStale(stale, match)
+	return d.deleteStale(stale, confirmMatch)
 }
 
 // deleteStale deletes the flows a scan selected that are still the same
 // connection and still selected.
 func (d *Datapath) deleteStale(stale []staleFlow, match func(gen uint32) bool) (int, error) {
+	if len(stale) == 0 {
+		return 0, nil
+	}
+	now, err := monotonicNow()
+	if err != nil {
+		return 0, err
+	}
 	n := 0
 	val := make([]byte, bpfc.FlowValueSize)
 	for _, sf := range stale {
@@ -167,10 +221,6 @@ func (d *Datapath) deleteStale(stale []staleFlow, match func(gen uint32) bool) (
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
 			continue
 		}
-		if err != nil {
-			return n, err
-		}
-		now, err := monotonicNow()
 		if err != nil {
 			return n, err
 		}

@@ -138,22 +138,25 @@ func (d *Datapath) Delays(id uint32) bool {
 // purges its flows, so a call whose purge failed can be retried.
 func (d *Datapath) Remove(id uint32) error {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.gens[id] != nil {
 		active, err := d.activeLocked()
 		if err != nil {
+			d.mu.Unlock()
 			return err
 		}
 		if active == id {
+			d.mu.Unlock()
 			return fmt.Errorf("generation %d is active", id)
 		}
 		if err := d.unloadLocked(id); err != nil {
+			d.mu.Unlock()
 			return err
 		}
 	}
+	d.mu.Unlock()
 	// An ID no longer loaded was unloaded by an earlier call whose purge
-	// failed, or by Unload: finish it.
-	if _, err := d.purgeFlows(func(gen uint32) bool { return gen == id }); err != nil {
+	// failed, or by Unload: finish it without holding d.mu across the scan.
+	if _, err := d.purgeFlows(func(gen uint32) bool { return gen == id }, nil); err != nil {
 		return fmt.Errorf("purge flows of generation %d: %w", id, err)
 	}
 	return nil
