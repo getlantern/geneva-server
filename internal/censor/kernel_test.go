@@ -19,7 +19,7 @@ func TestKernelSourceCounts(t *testing.T) {
 		t.Errorf("snapshot = %v", snap.Events)
 	}
 	// Every event is present, so a zero reads as zero rather than as a missing
-	// series — the same contract the userspace observer has.
+	// series.
 	for _, want := range []string{"syn", "rst", "fin", "data", "ack_only", "fragment", "undecodable"} {
 		if _, ok := snap.Events[want]; !ok {
 			t.Errorf("event %q missing from snapshot", want)
@@ -27,10 +27,8 @@ func TestKernelSourceCounts(t *testing.T) {
 	}
 }
 
-// TestKernelSourceAccumulatesAcrossResets is the property that makes these
-// counters usable as a metric: the kernel's counters are objects inside the
-// sidecar's table, so a strategy change rebuilds the table and restarts them
-// from zero. The exported series must not go backwards when that happens.
+// TestKernelSourceAccumulatesAcrossResets keeps the exported series
+// monotonic when the counters behind the source start over.
 func TestKernelSourceAccumulatesAcrossResets(t *testing.T) {
 	var raw map[string]uint64
 	k := NewKernelSource(func(context.Context) (map[string]uint64, error) { return raw, nil }, -1)
@@ -62,7 +60,7 @@ func TestKernelSourceKeepsCountsOnReadFailure(t *testing.T) {
 	fail := false
 	k := NewKernelSource(func(context.Context) (map[string]uint64, error) {
 		if fail {
-			return nil, errors.New("nft went away")
+			return nil, errors.New("read failed")
 		}
 		return map[string]uint64{"syn": 7}, nil
 	}, -1)
@@ -80,7 +78,7 @@ func TestKernelSourceKeepsCountsOnReadFailure(t *testing.T) {
 }
 
 // TestKernelSourceCachesReads keeps the read off the per-call path: Count is
-// called once per event per metric export, and each read is an nft invocation.
+// called once per event per metric export.
 func TestKernelSourceCachesReads(t *testing.T) {
 	var reads int
 	k := NewKernelSource(func(context.Context) (map[string]uint64, error) {

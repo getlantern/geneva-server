@@ -7,8 +7,9 @@ import (
 	"github.com/getlantern/geneva"
 	"github.com/getlantern/geneva/strategy"
 
-	"github.com/getlantern/geneva-server/internal/engine"
-	"github.com/getlantern/geneva-server/internal/nftables"
+	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
+
 	"github.com/getlantern/geneva-server/internal/testutil"
 )
 
@@ -24,11 +25,11 @@ func mustScope(t *testing.T, dna string) Scope {
 func TestScopeCanonicalizesDuplicateAndSubsumedSelectors(t *testing.T) {
 	duplicateDNA := strings.Repeat(`[TCP:flags:S]-duplicate-|`, 64) + ` \/`
 	duplicate := mustScope(t, duplicateDNA)
-	if got := duplicate.Outbound.Flags; len(got) != 1 || got[0] != (nftables.FlagMatch{Mask: 0xff, Value: 0x02}) {
+	if got := duplicate.Outbound.Flags; len(got) != 1 || got[0] != (FlagMatch{Mask: 0xff, Value: 0x02}) {
 		t.Fatalf("duplicate selector amplification was not canonicalized: %+v", got)
 	}
 	subsumed := mustScope(t, `[TCP:flags:S]-duplicate-|[TCP:flags:S*]-duplicate-| \/`)
-	if got := subsumed.Outbound.Flags; len(got) != 1 || got[0] != (nftables.FlagMatch{Mask: 0x02, Value: 0x02}) {
+	if got := subsumed.Outbound.Flags; len(got) != 1 || got[0] != (FlagMatch{Mask: 0x02, Value: 0x02}) {
 		t.Fatalf("subsumed selector was not removed: %+v", got)
 	}
 }
@@ -37,8 +38,8 @@ func TestScopeOf(t *testing.T) {
 	cases := []struct {
 		name     string
 		dna      string
-		outbound nftables.Selector
-		inbound  nftables.Selector
+		outbound Selector
+		inbound  Selector
 	}{
 		{
 			// The state an eval box boots in and the state a rollback leaves a
@@ -48,43 +49,43 @@ func TestScopeOf(t *testing.T) {
 		{
 			name:     "handshake outbound",
 			dna:      `[TCP:flags:S]-duplicate-| \/`,
-			outbound: nftables.Selector{Flags: []nftables.FlagMatch{{Mask: 0xff, Value: 0x02}}},
+			outbound: Selector{Flags: []FlagMatch{{Mask: 0xff, Value: 0x02}}},
 		},
 		{
 			// Geneva's non-wildcard flags trigger is equality, so the mask
 			// covers the whole byte: [TCP:flags:S] must not fire on SYN-ACK.
 			name:     "handshake with gas",
 			dna:      `[TCP:flags:S:3]-duplicate-| \/`,
-			outbound: nftables.Selector{Flags: []nftables.FlagMatch{{Mask: 0xff, Value: 0x02}}},
+			outbound: Selector{Flags: []FlagMatch{{Mask: 0xff, Value: 0x02}}},
 		},
 		{
 			name:     "wildcard is a subset match",
 			dna:      `[TCP:flags:S*]-duplicate-| \/`,
-			outbound: nftables.Selector{Flags: []nftables.FlagMatch{{Mask: 0x02, Value: 0x02}}},
+			outbound: Selector{Flags: []FlagMatch{{Mask: 0x02, Value: 0x02}}},
 		},
 		{
 			name:    "inbound only",
 			dna:     `\/ [TCP:flags:R]-drop-|`,
-			inbound: nftables.Selector{Flags: []nftables.FlagMatch{{Mask: 0xff, Value: 0x04}}},
+			inbound: Selector{Flags: []FlagMatch{{Mask: 0xff, Value: 0x04}}},
 		},
 		{
-			// A payload trigger cannot be expressed in nftables, so the whole
+			// A payload trigger can match any packet, so the whole
 			// direction widens to everything rather than guessing.
 			name:     "payload trigger widens to any",
 			dna:      `[TCP:load:GET]-duplicate-| \/`,
-			outbound: nftables.Selector{Any: true},
+			outbound: Selector{Any: true},
 		},
 		{
 			name:     "ip trigger widens to any",
 			dna:      `[IP:ttl:64]-duplicate-| \/`,
-			outbound: nftables.Selector{Any: true},
+			outbound: Selector{Any: true},
 		},
 		{
 			// One unexpressible trigger poisons its direction even when a
-			// sibling tree is narrow: the kernel cannot tell them apart.
+			// sibling tree is narrow: the direction acts on any packet.
 			name:     "mixed forest widens to any",
 			dna:      `[TCP:flags:S]-duplicate-|[TCP:load:GET]-drop-| \/`,
-			outbound: nftables.Selector{Any: true},
+			outbound: Selector{Any: true},
 		},
 	}
 
@@ -101,7 +102,7 @@ func TestScopeOf(t *testing.T) {
 	}
 }
 
-func assertSelector(t *testing.T, dir string, got, want nftables.Selector) {
+func assertSelector(t *testing.T, dir string, got, want Selector) {
 	t.Helper()
 	if got.Any != want.Any {
 		t.Errorf("%s Any = %v, want %v", dir, got.Any, want.Any)
@@ -116,11 +117,9 @@ func assertSelector(t *testing.T, dir string, got, want nftables.Selector) {
 	}
 }
 
-// TestScopeNeverNarrowerThanStrategy is the invariant the whole optimization
-// rests on: a packet the kernel filters out must be a packet the engine would
-// have handed back byte-for-byte anyway. If this test can find a packet that the
-// selector rejects but the strategy modifies, scoping is silently dropping
-// manipulations and the strategy is not being applied.
+// TestScopeNeverNarrowerThanStrategy checks the resource classification is
+// sound: a packet outside the scope is one the strategy hands back byte for
+// byte. A strategy classed handshake-scoped never acts on other packets.
 func TestScopeNeverNarrowerThanStrategy(t *testing.T) {
 	dnas := []string{
 		"",
@@ -155,30 +154,29 @@ func TestScopeNeverNarrowerThanStrategy(t *testing.T) {
 			}
 			for _, p := range packets {
 				if selectorMatches(sel, p.flags) {
-					continue // the kernel would queue it; nothing to prove
+					continue // in scope; nothing to prove
 				}
-				// A fresh engine per packet: triggers consume gas, and a
-				// shared engine would let one case mask another.
-				e, err := engine.New(dna)
+				// A fresh strategy per packet: triggers consume gas, and a
+				// shared one would let one case mask another.
+				s, err := geneva.NewStrategy(dna)
 				if err != nil {
-					t.Fatalf("engine.New(%q): %v", dna, err)
+					t.Fatalf("parse %q: %v", dna, err)
 				}
-				res, err := e.Process(p.raw, dir, nil)
+				pkt := gopacket.NewPacket(append([]byte(nil), p.raw...), layers.LayerTypeIPv4, gopacket.Default)
+				out, err := s.Apply(pkt, dir)
 				if err != nil {
-					t.Fatalf("dna=%q %s %s: Process: %v", dna, dir, p.name, err)
+					t.Fatalf("dna=%q %s %s: Apply: %v", dna, dir, p.name, err)
 				}
-				if res.Outcome != engine.OutcomeUnchanged {
-					t.Errorf("dna=%q %s %s: filtered by scope but engine returned %s — scoping would drop this manipulation",
-						dna, dir, p.name, res.Outcome)
+				if len(out) != 1 || string(out[0].Data()) != string(p.raw) {
+					t.Errorf("dna=%q %s %s: outside the scope but the strategy changed it", dna, dir, p.name)
 				}
 			}
 		}
 	}
 }
 
-// selectorMatches mirrors what the nftables rules do, so the test compares the
-// kernel's decision against the engine's rather than against itself.
-func selectorMatches(sel nftables.Selector, flags uint8) bool {
+// selectorMatches is what a selector means.
+func selectorMatches(sel Selector, flags uint8) bool {
 	if sel.Any {
 		return true
 	}

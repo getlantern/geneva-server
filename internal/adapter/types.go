@@ -170,13 +170,6 @@ func (a *Artifact) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Deployment is internal-only compatibility state. Generic callers never
-// provide numeric generations.
-type Deployment struct {
-	Generation uint32   `json:"generation"`
-	Identity   Identity `json:"identity"`
-}
-
 type Status struct {
 	Active   *ArtifactIdentity  `json:"active,omitempty"`
 	Prepared []ArtifactIdentity `json:"prepared,omitempty"`

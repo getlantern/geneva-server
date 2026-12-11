@@ -1,10 +1,7 @@
-// Package testutil holds test helpers shared by the packages that build
-// packets for the engine and program nftables. It is imported only from tests.
+// Package testutil holds packet builders shared by tests.
 package testutil
 
 import (
-	"os/exec"
-	"strings"
 	"testing"
 
 	"github.com/gopacket/gopacket"
@@ -46,16 +43,4 @@ func BuildTCP(t testing.TB, seq uint32, flags TCPFlags, payload []byte) []byte {
 		t.Fatalf("serialize: %v", err)
 	}
 	return buf.Bytes()
-}
-
-// TableExists reports whether an inet nftables table of the given name is
-// currently installed. It shells out to nft, so callers must already have
-// established that nft is present and the test may touch the kernel.
-func TableExists(t testing.TB, name string) bool {
-	t.Helper()
-	out, err := exec.Command("nft", "list", "tables", "inet").CombinedOutput()
-	if err != nil {
-		t.Fatalf("nft list tables: %v: %s", err, out)
-	}
-	return strings.Contains(string(out), "table inet "+name)
 }

@@ -6,41 +6,28 @@ import (
 	"time"
 )
 
-// Source is where the inbound TCP counts come from. Two implementations exist
-// and only one is active on a box:
-//
-//   - Observer, which classifies packets that NFQUEUE delivered to userspace.
-//     It only ever sees what the strategy already asked to be steered.
-//   - KernelSource, which reads nftables counters that classified the packets in
-//     the kernel. It sees every inbound packet on the proxy's port whether or
-//     not the strategy touches inbound, and costs no userspace round trip.
+// Source supplies the inbound TCP event counts.
 type Source interface {
 	Count(e Event) uint64
 	Snapshot() Snapshot
 }
 
-// KernelSource exposes nftables classification counters as censor events.
-//
-// This is what lets the burn signal survive steering being scoped to what a
-// strategy can act on. An outbound-only strategy steers no inbound packets, so
-// the userspace classifier sees nothing and the signal goes dark — while the
-// kernel can count what arrives for free, and does.
+// KernelSource exposes the datapath's classification counters as censor
+// events.
 type KernelSource struct {
 	read func(context.Context) (map[string]uint64, error)
 	ttl  time.Duration
 
 	mu sync.Mutex
-	// total is the monotonic count exported for each event. The kernel's
-	// counters are objects inside the sidecar's table, so they reset whenever
-	// the table is rebuilt — which a strategy change does. Accumulating deltas
-	// here keeps the exported series monotonic across those rebuilds, so a
-	// rollout does not look like a counter going backwards.
+	// total is the monotonic count exported for each event. Accumulating
+	// deltas keeps the exported series monotonic even if the counters behind
+	// read start over.
 	total [eventCount]uint64
 	// lastRaw is the previous reading, to difference against.
 	lastRaw  [eventCount]uint64
 	lastRead time.Time
 	// reading marks a read in flight, so concurrent callers return the
-	// last-known totals instead of queueing behind the nft subprocess.
+	// last-known totals instead of queueing behind it.
 	reading bool
 	// reads and readErrors are for diagnosis: a source that cannot read is
 	// reporting stale numbers, and Reads is how a test proves that happened.
@@ -51,16 +38,12 @@ type KernelSource struct {
 // than once per ttl. read is called with a short-lived context by whichever
 // goroutine asks for a count.
 //
-// A ttl of zero or less reads on every call. That is not what a box wants — one
-// nft invocation per event per metric export — but it is what a test wants, and
-// silently substituting a default would make the caching untestable.
+// A ttl of zero or less reads on every call, which is what a test wants.
 func NewKernelSource(read func(context.Context) (map[string]uint64, error), ttl time.Duration) *KernelSource {
 	return &KernelSource{read: read, ttl: ttl}
 }
 
-// eventByName maps the kernel counter names back to events. The kernel counters
-// are named for the events, so this is the identity for those it can classify;
-// fragment and undecodable have no kernel equivalent and stay at zero.
+// eventByName maps counter names back to events.
 var eventByName = func() map[string]Event {
 	m := make(map[string]Event, eventCount)
 	for e := Event(0); e < eventCount; e++ {
@@ -73,9 +56,9 @@ var eventByName = func() map[string]Event {
 // Failures leave the previous totals in place: stale counts are a better answer
 // than zeroes, which would read as "the censor stopped".
 //
-// The read itself — a fork+exec of nft — runs outside the lock: Count feeds the
-// metric callback and Snapshot feeds /healthz, and neither may stall behind a
-// slow subprocess. One caller reads; everyone else gets the last-known totals.
+// The read runs outside the lock: Count feeds the metric callback and Snapshot
+// feeds /healthz, and neither may stall behind it. One caller reads; everyone
+// else gets the last-known totals.
 func (k *KernelSource) refresh() {
 	k.mu.Lock()
 	if k.reading || (k.ttl > 0 && !k.lastRead.IsZero() && time.Since(k.lastRead) < k.ttl) {
@@ -107,8 +90,8 @@ func (k *KernelSource) refresh() {
 		case v >= k.lastRaw[e]:
 			k.total[e] += v - k.lastRaw[e]
 		default:
-			// The counter went backwards, so the table was rebuilt and the
-			// counter started over: everything it holds now is new.
+			// The counter went backwards, so it started over: everything
+			// it holds now is new.
 			k.total[e] += v
 		}
 		k.lastRaw[e] = v

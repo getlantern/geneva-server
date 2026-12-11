@@ -87,7 +87,8 @@ func NewPool(market string, capacity int) *Pool {
 	return p
 }
 
-// Observe implements the nfqueue.Observer contract. It never retains raw.
+// Observe records the header fields of one datagram, which may be cut short
+// after its headers. It never retains raw.
 func (p *Pool) Observe(raw []byte, _ strategy.Direction) {
 	pkt := gopacket.NewPacket(raw, layers.LayerTypeIPv4, gopacket.Lazy)
 	ip, _ := pkt.Layer(layers.LayerTypeIPv4).(*layers.IPv4)

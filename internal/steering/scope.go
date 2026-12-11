@@ -1,22 +1,11 @@
-// Package steering decides which packets have to reach userspace and keeps the
-// kernel's view in sync with the loaded strategy.
+// Package steering owns the adapter v1 lifecycle: generations, their
+// durable state, and which one new connections get on the eBPF datapath.
 //
-// The sidecar's cost is not the strategy — it is the NFQUEUE round trip. Every
-// steered packet is copied to userspace, decoded, handed to the engine and
-// verdicted, and on a small VPS that dominates the box's CPU: measured on a
-// 1-vCPU staging box, a bulk transfer fell from 105 MB/s to 25 MB/s with the
-// sidecar running and *no strategy at all*, while a strategy that duplicated
-// every data packet cost only ~4 MB/s beyond that.
-//
-// The fix is to queue only what a strategy could possibly act on. A Geneva
-// strategy is a list of (trigger, action tree) pairs, and a packet that matches
-// no trigger comes back out byte-for-byte — so filtering those packets in the
-// kernel is not an approximation, it is the same result reached without the
-// round trip. Most real strategies trigger on TCP flags (the handshake), which
-// nftables can match directly, so bulk data never leaves the kernel at all.
-//
-// Scoping is also what makes an empty strategy free: no trees means nothing can
-// match, which means no rules, which means no steering.
+// Scope classifies what a strategy acts on. Every packet on the port reaches
+// the datapath's triggers either way; the scope decides the generation's
+// resource class: a strategy that acts only on connection establishment
+// costs a trigger check per packet, one that can act on any packet may
+// rewrite or clone any of them.
 package steering
 
 import (
@@ -26,28 +15,39 @@ import (
 
 	"github.com/getlantern/geneva/actions"
 	"github.com/getlantern/geneva/strategy"
-
-	"github.com/getlantern/geneva-server/internal/nftables"
 )
 
-// Scope is the per-direction description of what a strategy can act on. It is
-// expressed in the selectors nftables programs, so deriving a scope and
-// programming the kernel share one vocabulary.
+// Scope is the per-direction description of what a strategy can act on.
 type Scope struct {
-	Outbound nftables.Selector
-	Inbound  nftables.Selector
+	Outbound Selector
+	Inbound  Selector
 }
 
-// Idle reports whether the strategy can act on nothing at all, in which case no
-// steering rules are needed and the sidecar has no effect on the box.
+// Selector is the TCP packets of one direction a strategy can act on: any
+// packet, or those matching one of the flag matches.
+type Selector struct {
+	Any   bool
+	Flags []FlagMatch
+}
+
+// Empty reports whether the direction acts on nothing.
+func (s Selector) Empty() bool { return !s.Any && len(s.Flags) == 0 }
+
+// FlagMatch matches the packets for which `tcp flags & Mask == Value`.
+type FlagMatch struct {
+	Mask  uint8
+	Value uint8
+}
+
+// Idle reports whether the strategy can act on nothing at all.
 func (s Scope) Idle() bool { return s.Outbound.Empty() && s.Inbound.Empty() }
 
-// tcpFlagBits maps Geneva's flag letters to the bits of the TCP flags byte, in
-// nftables' order. Geneva also understands 'N' (the NS bit), which lives in the
+// tcpFlagBits maps Geneva's flag letters to the bits of the TCP flags byte, from bit 0.
+// Geneva also understands 'N' (the NS bit), which lives in the
 // reserved nibble rather than the flags byte, so a trigger naming it cannot be
 // expressed as a flags match and falls back to Any.
 var tcpFlagBits = map[rune]uint8{
-	'F': 0x01, // fin
+	'F': 0x01, // ffrom bit 0.
 	'S': 0x02, // syn
 	'R': 0x04, // rst
 	'P': 0x08, // psh
@@ -69,17 +69,16 @@ func Of(s *strategy.Strategy) Scope {
 	}
 }
 
-func selectorOf(f strategy.Forest) nftables.Selector {
-	var sel nftables.Selector
+func selectorOf(f strategy.Forest) Selector {
+	var sel Selector
 	for _, tree := range f {
 		if tree == nil || tree.Trigger == nil {
 			continue
 		}
 		m, ok := flagMatchOf(tree)
 		if !ok {
-			// One unexpressible trigger widens the whole direction: the kernel
-			// cannot decide what this forest cares about, so it must ask.
-			return nftables.Selector{Any: true}
+			// A trigger on anything but the flags can match any packet.
+			return Selector{Any: true}
 		}
 		sel.Flags = append(sel.Flags, m)
 	}
@@ -87,12 +86,12 @@ func selectorOf(f strategy.Forest) nftables.Selector {
 	return sel
 }
 
-func canonicalFlags(in []nftables.FlagMatch) []nftables.FlagMatch {
-	unique := make(map[nftables.FlagMatch]struct{}, len(in))
+func canonicalFlags(in []FlagMatch) []FlagMatch {
+	unique := make(map[FlagMatch]struct{}, len(in))
 	for _, match := range in {
 		unique[match] = struct{}{}
 	}
-	out := make([]nftables.FlagMatch, 0, len(unique))
+	out := make([]FlagMatch, 0, len(unique))
 	for candidate := range unique {
 		subsumed := false
 		for broader := range unique {
@@ -126,38 +125,38 @@ func canonicalFlags(in []nftables.FlagMatch) []nftables.FlagMatch {
 // serialization every strategy already round-trips through — it is the wire
 // format, not a debug rendering — and the upstream trigger types keep their
 // value field private.
-func flagMatchOf(tree *actions.ActionTree) (nftables.FlagMatch, bool) {
+func flagMatchOf(tree *actions.ActionTree) (FlagMatch, bool) {
 	t := tree.Trigger
 	if t.Protocol() != "TCP" || t.Field() != "flags" {
-		return nftables.FlagMatch{}, false
+		return FlagMatch{}, false
 	}
 	value, ok := triggerValue(t.String())
 	if !ok {
-		return nftables.FlagMatch{}, false
+		return FlagMatch{}, false
 	}
 
 	wildcard := strings.HasSuffix(value, "*")
 	value = strings.TrimSuffix(value, "*")
 	if value == "" {
-		return nftables.FlagMatch{}, false
+		return FlagMatch{}, false
 	}
 
 	var want uint8
 	for _, c := range value {
 		bit, ok := tcpFlagBits[c]
 		if !ok {
-			return nftables.FlagMatch{}, false
+			return FlagMatch{}, false
 		}
 		want |= bit
 	}
 	if wildcard {
 		// "these bits set, others free"
-		return nftables.FlagMatch{Mask: want, Value: want}, true
+		return FlagMatch{Mask: want, Value: want}, true
 	}
 	// Exact equality over the whole flags byte. Geneva's non-wildcard flags
 	// match is equality, not "contains": `[TCP:flags:S]` does not fire on a
 	// SYN-ACK.
-	return nftables.FlagMatch{Mask: 0xff, Value: want}, true
+	return FlagMatch{Mask: 0xff, Value: want}, true
 }
 
 // triggerValue extracts the value from a serialized trigger, i.e. "S" from

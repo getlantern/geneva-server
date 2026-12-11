@@ -1,26 +1,43 @@
-//go:build linux
-
 package main
 
 import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/getlantern/geneva/strategy"
 
 	"github.com/getlantern/geneva-server/internal/adapter"
-	"github.com/getlantern/geneva-server/internal/engine"
+	"github.com/getlantern/geneva-server/internal/bpfdp"
+	"github.com/getlantern/geneva-server/internal/netdev"
 	"github.com/getlantern/geneva-server/internal/steering"
 )
 
 const testDNA = `[TCP:flags:S]-drop-| \/`
 
-type idleConnections struct{}
-
-func (idleConnections) Count(context.Context, uint32, uint16) (int, error) { return 0, nil }
-func (idleConnections) Counts(context.Context, uint16) (map[uint32]int, error) {
-	return map[uint32]int{}, nil
+// memDatapath keeps generations in memory and counts no flows.
+type memDatapath struct {
+	loaded map[uint32]bool
+	active uint32
 }
-func (idleConnections) Neutralize(context.Context, uint16) (int, error) { return 0, nil }
+
+func (m *memDatapath) Load(id uint32, _ *strategy.Strategy) error {
+	m.loaded[id] = true
+	return nil
+}
+func (m *memDatapath) Remove(id uint32) error                         { delete(m.loaded, id); return nil }
+func (m *memDatapath) SetActive(id uint32) error                      { m.active = id; return nil }
+func (*memDatapath) Delays(uint32) bool                               { return false }
+func (*memDatapath) FlowCounts(time.Duration) (map[uint32]int, error) { return map[uint32]int{}, nil }
+func (*memDatapath) Counters(uint32) (bpfdp.Counters, bool, error) {
+	return bpfdp.Counters{}, true, nil
+}
+func (*memDatapath) Total() (bpfdp.Counters, error) { return bpfdp.Counters{}, nil }
+func (*memDatapath) Sweep() (int, error)            { return 0, nil }
+func (*memDatapath) Attach() error                  { return nil }
+func (*memDatapath) Attached() bool                 { return true }
+func (*memDatapath) Port() uint16                   { return 443 }
 
 // withBuildVersion runs the process as if it had been built as build.
 func withBuildVersion(t *testing.T, build string) {
@@ -32,11 +49,12 @@ func withBuildVersion(t *testing.T, build string) {
 
 func newTestController(t *testing.T, stateFile string) *steering.Controller {
 	t.Helper()
-	cfg := steeringConfig(&runCmd{}, func(err error) { t.Errorf("fatal: %v", err) })
-	cfg.NoNFT = true
+	cfg := steeringConfig(&runCmd{Iface: "eth0"}, &memDatapath{loaded: map[uint32]bool{}}, func(err error) { t.Errorf("fatal: %v", err) })
 	cfg.StateFile = stateFile
-	cfg.Connections = idleConnections{}
-	c := steering.New(engine.NewRegistry(), cfg, nil)
+	cfg.CaptureOffloads = func(context.Context, string, string) (*netdev.Original, error) {
+		return &netdev.Original{Interface: "eth0"}, nil
+	}
+	c := steering.New(cfg, nil)
 	if err := c.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}

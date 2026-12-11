@@ -10,13 +10,17 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/getlantern/geneva/strategy"
-
 	"github.com/getlantern/geneva-server/internal/adapter"
 	"github.com/getlantern/geneva-server/internal/canary"
 	"github.com/getlantern/geneva-server/internal/censor"
 	"github.com/getlantern/geneva-server/internal/engine"
 )
+
+// fakeEngine reports a fixed strategy and counters.
+type fakeEngine struct{ dna string }
+
+func (e fakeEngine) DNA() string             { return e.dna }
+func (fakeEngine) Snapshot() engine.Snapshot { return engine.Snapshot{} }
 
 type fakeAdapter struct {
 	prepared adapter.Artifact
@@ -83,10 +87,7 @@ func (*fakeAdapter) Rollback(context.Context, adapter.Artifact) error { return n
 
 func newTestServer(t *testing.T, mode, dna string, withCanary bool) *httptest.Server {
 	t.Helper()
-	eng, err := engine.New(dna)
-	if err != nil {
-		t.Fatalf("engine: %v", err)
-	}
+	eng := fakeEngine{dna: dna}
 	p := Providers{
 		Mode:     mode,
 		Version:  "test",
@@ -122,7 +123,7 @@ func TestHealthz(t *testing.T) {
 }
 
 func TestHealthzReportsLifecycleIntegrityFailureWhileControlRemainsReachable(t *testing.T) {
-	eng := engine.NewRegistry()
+	eng := fakeEngine{}
 	srv := httptest.NewServer(New(Providers{
 		Mode: "prod", Version: "test", Engine: eng,
 		Health: func() error { return errors.New("adapter state quarantined") },
@@ -191,13 +192,11 @@ func TestMetricsEndpointGone(t *testing.T) {
 }
 
 func TestHealthzReportsInboundTCP(t *testing.T) {
-	eng, err := engine.New("")
-	if err != nil {
-		t.Fatalf("engine: %v", err)
-	}
-	obs := censor.New()
+	eng := fakeEngine{}
 	// One inbound SYN, so the reported counts are non-trivially populated.
-	obs.Observe(synPacket(t), strategy.DirectionInbound)
+	obs := censor.NewKernelSource(func(context.Context) (map[string]uint64, error) {
+		return map[string]uint64{"syn": 1}, nil
+	}, -1)
 
 	srv := httptest.NewServer(New(Providers{
 		Mode:       "eval",
@@ -227,10 +226,7 @@ func TestHealthzReportsInboundTCP(t *testing.T) {
 }
 
 func TestVersionedAdapterPrepareAndActivate(t *testing.T) {
-	eng, err := engine.New("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	eng := fakeEngine{}
 	a := &fakeAdapter{}
 	srv := httptest.NewServer(New(Providers{Mode: "eval", Engine: eng, Adapter: a}).Handler())
 	t.Cleanup(srv.Close)
@@ -261,10 +257,7 @@ func TestVersionedAdapterPrepareAndActivate(t *testing.T) {
 }
 
 func TestAdapterDescriptorUsesExactNumericV1WireContract(t *testing.T) {
-	eng, err := engine.New("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	eng := fakeEngine{}
 	h := New(Providers{Mode: "eval", Engine: eng, Adapter: &fakeAdapter{}}).Handler()
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/adapter/descriptor", nil))
@@ -295,10 +288,7 @@ func TestAdapterDescriptorUsesExactNumericV1WireContract(t *testing.T) {
 }
 
 func TestVersionedAdapterRejectsSerializedRequestOver256KiB(t *testing.T) {
-	eng, err := engine.New("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	eng := fakeEngine{}
 	srv := httptest.NewServer(New(Providers{Mode: "eval", Engine: eng, Adapter: &fakeAdapter{}}).Handler())
 	t.Cleanup(srv.Close)
 	payload := []byte(strings.Repeat("x", adapter.MaxArtifactSize+1))
@@ -318,10 +308,7 @@ func TestVersionedAdapterRejectsSerializedRequestOver256KiB(t *testing.T) {
 }
 
 func TestVersionedAdapterAcceptsFull256KiBArtifact(t *testing.T) {
-	eng, err := engine.New("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	eng := fakeEngine{}
 	a := &fakeAdapter{}
 	srv := httptest.NewServer(New(Providers{Mode: "eval", Engine: eng, Adapter: a}).Handler())
 	t.Cleanup(srv.Close)
@@ -341,10 +328,7 @@ func TestVersionedAdapterAcceptsFull256KiBArtifact(t *testing.T) {
 }
 
 func TestAdapterOperationUsesRequestCancellation(t *testing.T) {
-	eng, err := engine.New("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	eng := fakeEngine{}
 	a := &canceledAdapter{}
 	h := New(Providers{Mode: "eval", Engine: eng, Adapter: a}).Handler()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -367,7 +351,7 @@ func TestLifecycleResultClassifiesClientAndServerFailures(t *testing.T) {
 		{name: "invalid artifact", err: engine.ErrInvalidStrategy, want: http.StatusBadRequest},
 		{name: "state conflict", err: fmt.Errorf("%w: not prepared", adapter.ErrLifecycleConflict), want: http.StatusConflict},
 		{name: "deadline", err: context.DeadlineExceeded, want: http.StatusGatewayTimeout},
-		{name: "kernel failure", err: errors.New("nft transaction failed"), want: http.StatusInternalServerError},
+		{name: "kernel failure", err: errors.New("map update failed"), want: http.StatusInternalServerError},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -381,10 +365,7 @@ func TestLifecycleResultClassifiesClientAndServerFailures(t *testing.T) {
 }
 
 func TestStrategyRouteIsNotExposed(t *testing.T) {
-	eng, err := engine.New("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	eng := fakeEngine{}
 	srv := httptest.NewServer(New(Providers{Mode: "eval", Engine: eng, Adapter: &fakeAdapter{}}).Handler())
 	defer srv.Close()
 	resp, err := http.Get(srv.URL + "/strategy")
@@ -398,13 +379,3 @@ func TestStrategyRouteIsNotExposed(t *testing.T) {
 }
 
 // synPacket builds a minimal inbound IPv4/TCP SYN.
-func synPacket(t *testing.T) []byte {
-	t.Helper()
-	pkt := make([]byte, 40)
-	pkt[0] = 0x45 // IPv4, 5-word header
-	pkt[2], pkt[3] = 0, 40
-	pkt[9] = 6          // TCP
-	pkt[20+12] = 5 << 4 // 5-word TCP header
-	pkt[20+13] = 1 << 1 // SYN
-	return pkt
-}

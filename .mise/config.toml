@@ -23,7 +23,7 @@ description = "build the geneva-server binary into bin/"
 run = "make build"
 
 [tasks.test]
-description = "unit + packet-level tests (root-gated nftables tests self-skip)"
+description = "unit tests (root-gated BPF tests self-skip; see make test-bpf)"
 run = "make test"
 
 [tasks."test:race"]
