@@ -219,6 +219,13 @@ func testDispatcher(t *testing.T, k Kernel) {
 	if gen, _, _ := r.flow(t, client, server, 40000, 443); gen != 0 {
 		t.Fatalf("SYN with a new ISN replaced a live entry: generation %d", gen)
 	}
+	// A last packet stamped after the dispatcher read the clock (another
+	// CPU) is not a flow silent for ages.
+	r.age(t, client, server, 40000, 443, -time.Hour)
+	r.run(t, withSeq(pk["syn"], 3000), true)
+	if gen, _, _ := r.flow(t, client, server, 40000, 443); gen != 0 {
+		t.Fatalf("SYN with a new ISN replaced an entry stamped ahead of the clock: generation %d", gen)
+	}
 	// ...but does once the flow has been silent long enough.
 	r.age(t, client, server, 40000, 443, FlowReuseAfter+time.Second)
 	if got := r.run(t, withSeq(pk["syn"], 2000), true); got != pass {
@@ -310,14 +317,14 @@ func testDispatcher(t *testing.T, k Kernel) {
 
 	// Censor counts: every inbound packet on the port.
 	c := r.counters(t, CensorMap, NumCensorEvents)
-	want := map[int]uint64{CensorSYN: 8, CensorACKOnly: 4, CensorFIN: 1, CensorRST: 1}
+	want := map[int]uint64{CensorSYN: 9, CensorACKOnly: 4, CensorFIN: 1, CensorRST: 1}
 	for ev := range NumCensorEvents {
 		if c[ev] != want[ev] {
 			t.Errorf("censor event %d: %d, want %d (all %v)", ev, c[ev], want[ev], c)
 		}
 	}
 	d := r.counters(t, DispatchMap, NumDispatchStats)
-	if d[DispatchAssigned] != 2 || d[DispatchNoProgram] != 3 || d[DispatchUntracked] != 5 {
+	if d[DispatchAssigned] != 2 || d[DispatchNoProgram] != 3 || d[DispatchUntracked] != 6 {
 		t.Errorf("dispatch counters %v", d)
 	}
 }

@@ -362,16 +362,14 @@ func Dispatcher(c DispatcherConfig) (*ebpf.ProgramSpec, error) {
 			asm.StoreImm(asm.RFP, dsFlowV+12, 0, asm.Word),
 			asm.FnKtimeGetNs.Call(),
 			asm.StoreMem(asm.RFP, dsFlowV+FlowLastSeen, asm.R0, asm.DWord),
-			// Two copies of the SYN on two CPUs can both decide to assign,
-			// and across an activation they would pick different
-			// generations. Only one claims the entry: a first assignment
-			// only inserts, and a replacement swaps generation and ISN only
-			// if they are still the ones it decided on. The loser follows
-			// the winner's entry. A replacement clears the flags and
-			// refreshes the time first, so a third SYN never sees the new
-			// generation with the old connection's end and replaces it
-			// again; if the swap fails, the entry was just claimed and
-			// needed the same.
+			// The kernel receives the packets of one 4-tuple on one CPU at
+			// a time (RSS and RPS hash it; RFS moves a flow only once its
+			// old queue drained), so two SYNs of a tuple do not run this
+			// concurrently. Should they, only one claims the entry: a first
+			// assignment only inserts, and a replacement swaps generation
+			// and ISN only if they are still the ones it decided on. The
+			// loser follows the winner's entry. The replacement's flags and
+			// time are not part of the swap; they are written first.
 			asm.JNE.Imm(asm.R7, 0, "replace"),
 			asm.LoadMapPtr(asm.R1, 0).WithReference(string(FlowMap)),
 			asm.Mov.Reg(asm.R2, asm.RFP),

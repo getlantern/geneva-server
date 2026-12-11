@@ -461,8 +461,8 @@ func TestDatapathFlowsSurviveReopen(t *testing.T) {
 	load(t, d2, 1, `[TCP:flags:PA]-duplicate-| \/`)
 	// A reset flow no longer counts as live but is still retained.
 	setFlowFlags(t, d2, bpfc.FlowRST)
-	if counts, _ := d2.FlowCounts(0); counts[1] != 0 {
-		t.Fatalf("reset flow counted live: %v", counts)
+	if counts, err := d2.FlowCounts(0); err != nil || counts[1] != 0 {
+		t.Fatalf("reset flow counted live: %v, %v", counts, err)
 	}
 	if counts, err := d2.Retained(); err != nil || counts[1] != 1 {
 		t.Fatalf("reset flow not retained: %v, %v", counts, err)
