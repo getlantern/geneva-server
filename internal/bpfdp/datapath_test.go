@@ -391,7 +391,7 @@ func TestDatapathSleep(t *testing.T) {
 	if err != nil || honours {
 		t.Fatalf("default qdisc honours delay: %v %v", honours, err)
 	}
-	r.in(r.server, func() { err = InstallFQ("v0") })
+	r.in(r.server, func() { _, err = InstallFQ("v0") })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,9 +423,14 @@ func TestDatapathSleep(t *testing.T) {
 	if err != nil || honours {
 		t.Fatalf("after restore: %v %v", honours, err)
 	}
-	// An fq someone else installed is not removed.
+	// An fq someone else installed is neither replaced nor removed.
 	if out, err := exec.Command("tc", "-n", r.server, "qdisc", "replace", "dev", "v0", "root", "handle", "1:", "fq").CombinedOutput(); err != nil {
 		t.Fatalf("tc: %v\n%s", err, out)
+	}
+	var installed bool
+	r.in(r.server, func() { installed, err = InstallFQ("v0") })
+	if err != nil || installed {
+		t.Fatalf("install over another fq: installed %v, %v", installed, err)
 	}
 	r.in(r.server, func() { err = RestoreFQ("v0") })
 	if err != nil {
@@ -468,22 +473,30 @@ func TestDatapathFlowTableResize(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A replacement that cannot be created leaves the old table pinned.
+	// A replacement that cannot be created, or pinned in place, leaves the
+	// old table pinned.
+	failedResize := func(step string) {
+		t.Helper()
+		var openErr error
+		r.in(r.server, func() { _, openErr = Open(Config{Iface: "v0", Port: 443, BPFFS: r.bpffs, FlowTableSize: 4096}) })
+		if openErr == nil {
+			t.Fatalf("%s: open succeeded without a flow table", step)
+		}
+		kept, err := ebpf.LoadPinnedMap(filepath.Join(r.bpffs, string(bpfc.FlowMap)), nil)
+		if err != nil {
+			t.Fatalf("%s: old table unpinned by a failed resize: %v", step, err)
+		}
+		defer func() { _ = kept.Close() }()
+		if ki, err := kept.Info(); err != nil || ki.MaxEntries != 2048 {
+			t.Fatalf("%s: pinned table after a failed resize: %+v, %v", step, ki, err)
+		}
+	}
+	defer func() { newMap, renamePin = ebpf.NewMap, os.Rename }()
 	newMap = func(*ebpf.MapSpec) (*ebpf.Map, error) { return nil, errors.New("cannot allocate memory") }
-	defer func() { newMap = ebpf.NewMap }()
-	var openErr error
-	r.in(r.server, func() { _, openErr = Open(Config{Iface: "v0", Port: 443, BPFFS: r.bpffs, FlowTableSize: 4096}) })
-	if openErr == nil {
-		t.Fatal("open succeeded without a flow table")
-	}
-	kept, err := ebpf.LoadPinnedMap(filepath.Join(r.bpffs, string(bpfc.FlowMap)), nil)
-	if err != nil {
-		t.Fatalf("old table unpinned by a failed resize: %v", err)
-	}
-	defer func() { _ = kept.Close() }()
-	if ki, err := kept.Info(); err != nil || ki.MaxEntries != 2048 {
-		t.Fatalf("pinned table after a failed resize: %+v, %v", ki, err)
-	}
+	failedResize("create")
+	newMap = ebpf.NewMap
+	renamePin = func(string, string) error { return errors.New("killed") }
+	failedResize("rename")
 }
 
 func TestDatapathFlowsSurviveReopen(t *testing.T) {

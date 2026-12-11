@@ -196,6 +196,7 @@ type fakeHost struct {
 	restoreErr  error
 	fq          bool
 	honours     bool
+	raced       bool // someone else's fq appears as InstallFQ runs
 }
 
 func (h *fakeHost) configure(cfg *Config) {
@@ -219,7 +220,14 @@ func (h *fakeHost) configure(cfg *Config) {
 		return nil
 	}
 	cfg.HonoursDelay = func(string) (bool, error) { return h.honours || h.fq, nil }
-	cfg.InstallFQ = func(string) error { h.fq = true; return nil }
+	cfg.InstallFQ = func(string) (bool, error) {
+		if h.raced {
+			h.honours = true
+			return false, nil
+		}
+		h.fq = true
+		return true, nil
+	}
 	cfg.RestoreFQ = func(string) error { h.fq = false; return nil }
 }
 
@@ -1366,6 +1374,7 @@ func TestOffloadOwnershipNamesInterface(t *testing.T) {
 func TestMalformedOwnershipIsQuarantined(t *testing.T) {
 	for name, mutate := range map[string]func(*persistedState){
 		"offloads without interface": func(s *persistedState) { s.Offloads = &netdev.Original{} },
+		"impossible interface name":  func(s *persistedState) { s.FQ = "eth/0" },
 		"owners disagree": func(s *persistedState) {
 			s.Offloads = &netdev.Original{Interface: "eth0"}
 			s.FQ = "eth1"
@@ -1393,5 +1402,25 @@ func TestMalformedOwnershipIsQuarantined(t *testing.T) {
 				t.Fatalf("malformed ownership not quarantined: %+v", h.c.State())
 			}
 		})
+	}
+}
+
+// TestRacedFQIsNotOwned pins that an fq root someone else installed just
+// before ours is not recorded as ours.
+func TestRacedFQIsNotOwned(t *testing.T) {
+	h := newHarness(t)
+	h.host.raced = true
+	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
+	h.prepare(sleepy)
+	h.activate(sleepy)
+	if h.c.State().FQInstalled {
+		t.Fatal("someone else's fq recorded as ours")
+	}
+	b, err := os.ReadFile(h.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "fq_interface") {
+		t.Fatalf("someone else's fq persisted as ours:\n%s", b)
 	}
 }

@@ -56,47 +56,50 @@ func HonoursDelay(iface string) (bool, error) {
 	return ok && honoursTstamp(root, qs), nil
 }
 
-// InstallFQ replaces the interface's root qdisc with fq. A root configured
-// outside geneva-server is left alone and is an error.
-func InstallFQ(iface string) error {
+// InstallFQ puts fq at the interface's root in place of the kernel's
+// default, and reports whether it did. A root that already honours
+// delivery times is left alone (false); any other root configured outside
+// geneva-server is an error. The request only creates: a root installed
+// after the check makes it fail rather than be replaced.
+func InstallFQ(iface string) (bool, error) {
 	ifc, err := net.InterfaceByName(iface)
 	if err != nil {
-		return err
+		return false, err
 	}
 	c, err := rtnl()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = c.Close() }()
 	qs, err := listQdiscs(c, ifc.Index)
 	if err != nil {
-		return err
+		return false, err
 	}
 	root, ok := rootOf(qs)
 	if ok && honoursTstamp(root, qs) {
 		// Installed by someone else since the caller looked: it serves.
-		return nil
+		return false, nil
 	}
 	if ok && root.handle != 0 {
-		return fmt.Errorf("root qdisc %s %x: on %s was configured outside geneva-server; a strategy that sleeps needs fq", root.kind, root.handle>>16, iface)
+		return false, fmt.Errorf("root qdisc %s %x: on %s was configured outside geneva-server; a strategy that sleeps needs fq", root.kind, root.handle>>16, iface)
 	}
 	ae := netlink.NewAttributeEncoder()
 	ae.String(tcaKind, "fq")
 	attrs, err := ae.Encode()
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, err = c.Execute(netlink.Message{
 		Header: netlink.Header{
 			Type:  unix.RTM_NEWQDISC,
-			Flags: netlink.Request | netlink.Acknowledge | netlink.Create | netlink.Replace,
+			Flags: netlink.Request | netlink.Acknowledge | netlink.Create | netlink.Excl,
 		},
 		Data: append(tcmsg(ifc.Index, fqHandle, tcHRoot), attrs...),
 	})
 	if err != nil {
-		return fmt.Errorf("install fq on %s: %w", iface, err)
+		return false, fmt.Errorf("install fq on %s: %w", iface, err)
 	}
-	return nil
+	return true, nil
 }
 
 // RestoreFQ deletes the fq root InstallFQ installed, which brings back the

@@ -172,6 +172,11 @@ func lockDir(dir string) (*os.File, error) {
 func openFlows(cfg Config) (*ebpf.Map, error) {
 	spec := bpfc.FlowSpec(cfg.FlowTableSize)
 	spec.Pinning = ebpf.PinByName
+	// A replacement a killed process pinned and never renamed holds its
+	// memory until removed.
+	if err := os.Remove(replacementPin(cfg, spec)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("remove stale flow table replacement: %w", err)
+	}
 	opts := ebpf.MapOptions{PinPath: cfg.BPFFS}
 	m, err := ebpf.NewMapWithOptions(spec, opts)
 	if errors.Is(err, ebpf.ErrMapIncompatible) {
@@ -183,8 +188,18 @@ func openFlows(cfg Config) (*ebpf.Map, error) {
 	return m, nil
 }
 
-// newMap creates a map; tests replace it to make creation fail.
-var newMap = ebpf.NewMap
+// newMap and renamePin create a map and move a pin; tests replace them to
+// make a step fail.
+var (
+	newMap    = ebpf.NewMap
+	renamePin = os.Rename
+)
+
+// replacementPin is where replaceFlows pins a new table before renaming it.
+// bpffs refuses names with a dot.
+func replacementPin(cfg Config, spec *ebpf.MapSpec) string {
+	return filepath.Join(cfg.BPFFS, spec.Name+"_new")
+}
 
 // replaceFlows creates a flow table and pins it over the incompatible one:
 // pinned under a temporary name, then renamed over it, so the old table
@@ -199,12 +214,11 @@ func replaceFlows(cfg Config, spec *ebpf.MapSpec) (*ebpf.Map, error) {
 	}
 	defer func() { _ = m.Close() }()
 	path := filepath.Join(cfg.BPFFS, spec.Name)
-	tmp := path + "_new" // bpffs refuses names with a dot
-	_ = os.Remove(tmp)   // left by a process killed in between
+	tmp := replacementPin(cfg, spec)
 	if err := m.Pin(tmp); err != nil {
 		return nil, fmt.Errorf("pin replacement: %w", err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := renamePin(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return nil, fmt.Errorf("replace pin: %w", err)
 	}

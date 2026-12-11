@@ -93,8 +93,10 @@ type Config struct {
 	// HonoursDelay, InstallFQ and RestoreFQ manage the fq root qdisc a
 	// generation that sleeps needs.
 	HonoursDelay func(iface string) (bool, error)
-	InstallFQ    func(iface string) error
-	RestoreFQ    func(iface string) error
+	// InstallFQ reports whether it installed fq; false when a root that
+	// honours delivery times appeared in the meantime.
+	InstallFQ func(iface string) (bool, error)
+	RestoreFQ func(iface string) error
 	// Now is the clock; it defaults to time.Now.
 	Now func() time.Time
 	// Fatal is called when durable state can no longer be written.
@@ -677,8 +679,9 @@ func (c *Controller) Drain(ctx context.Context, identity adapter.ArtifactIdentit
 }
 
 // Sweep deletes the flow table entries of ended connections and of
-// unloaded generations, and restores the host settings once no generation
-// that needs them has a flow left (fq bpfc.MaxDelay after that).
+// unloaded generations, and restores the host settings once no active or
+// draining generation needs them and no drained one has a flow left (fq
+// bpfc.MaxDelay after that).
 func (c *Controller) Sweep(ctx context.Context) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -970,23 +973,23 @@ func (c *Controller) ensureFQLocked() error {
 	if ok {
 		return nil
 	}
-	if c.fq {
-		if err := c.cfg.InstallFQ(c.cfg.Iface); err != nil {
+	verb := "reinstalled"
+	if !c.fq {
+		verb = "installed"
+		c.fq = true
+		if err := c.persistLocked(); err != nil {
+			c.fq = false
 			return err
 		}
-		c.log.Infof("reinstalled fq root qdisc on %s for delayed packets", c.cfg.Iface)
-		return nil
 	}
-	c.fq = true
-	if err := c.persistLocked(); err != nil {
-		c.fq = false
-		return err
-	}
-	if err := c.cfg.InstallFQ(c.cfg.Iface); err != nil {
+	installed, err := c.cfg.InstallFQ(c.cfg.Iface)
+	if err != nil || !installed {
+		// Not ours: none was installed, or one someone else put there
+		// serves.
 		c.fq = false
 		return errors.Join(err, c.persistLocked())
 	}
-	c.log.Infof("installed fq root qdisc on %s for delayed packets", c.cfg.Iface)
+	c.log.Infof("%s fq root qdisc on %s for delayed packets", verb, c.cfg.Iface)
 	return nil
 }
 
@@ -1280,18 +1283,35 @@ func (c *Controller) loadLocked() (retErr error) {
 func hostOwner(s persistedState) (string, error) {
 	owner := ""
 	if s.Offloads != nil {
-		if s.Offloads.Interface == "" {
-			return "", errors.New("persisted offload owner names no interface")
+		if !validInterfaceName(s.Offloads.Interface) {
+			return "", fmt.Errorf("persisted offload owner names no valid interface: %q", s.Offloads.Interface)
 		}
 		owner = s.Offloads.Interface
 	}
 	if s.FQ != "" {
+		if !validInterfaceName(s.FQ) {
+			return "", fmt.Errorf("persisted qdisc owner names no valid interface: %q", s.FQ)
+		}
 		if owner != "" && owner != s.FQ {
 			return "", fmt.Errorf("persisted offload and qdisc owners name %q and %q", owner, s.FQ)
 		}
 		owner = s.FQ
 	}
 	return owner, nil
+}
+
+// validInterfaceName reports whether Linux accepts name for an interface
+// (dev_valid_name).
+func validInterfaceName(name string) bool {
+	if name == "" || len(name) >= 16 || name == "." || name == ".." {
+		return false
+	}
+	for _, r := range name {
+		if r == '/' || r == ':' || r == ' ' || r == '\t' || r == '\n' || r == '\v' || r == '\f' || r == '\r' {
+			return false
+		}
+	}
+	return true
 }
 
 // operationalError is a failure to read durable state, to load a
