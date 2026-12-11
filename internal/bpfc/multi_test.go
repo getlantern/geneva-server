@@ -2,6 +2,7 @@ package bpfc
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"runtime"
 	"strings"
@@ -18,6 +19,13 @@ import (
 // loopback is up. BPF_PROG_TEST_RUN gives the skb that namespace's loopback,
 // so packets a program clones out are sent on it.
 func inNetns(t *testing.T, fn func()) {
+	t.Helper()
+	inNetnsLo(t, true, fn)
+}
+
+// inNetnsLo is inNetns with loopback left down unless up: a redirect to a
+// device that is down fails.
+func inNetnsLo(t *testing.T, up bool, fn func()) {
 	t.Helper()
 	done := make(chan struct{})
 	go func() {
@@ -40,10 +48,12 @@ func inNetns(t *testing.T, fn func()) {
 			t.Errorf("ifreq: %v", err)
 			return
 		}
-		ifr.SetUint16(unix.IFF_UP | unix.IFF_LOOPBACK | unix.IFF_RUNNING)
-		if err := unix.IoctlIfreq(fd, unix.SIOCSIFFLAGS, ifr); err != nil {
-			t.Errorf("lo up: %v", err)
-			return
+		if up {
+			ifr.SetUint16(unix.IFF_UP | unix.IFF_LOOPBACK | unix.IFF_RUNNING)
+			if err := unix.IoctlIfreq(fd, unix.SIOCSIFFLAGS, ifr); err != nil {
+				t.Errorf("lo up: %v", err)
+				return
+			}
 		}
 		fn()
 	}()
@@ -298,5 +308,47 @@ func TestInboundOutputsKeepOrder(t *testing.T) {
 			}
 		}
 		compareOutputs(t, dna, "ack", true, got, libraryApply(t, s, pkt, strategy.DirectionInbound))
+	})
+}
+
+// TestInboundUnsentOutputsPassOriginal pins that when no inbound clone can
+// be sent, the original packet goes up the stack, restored from the
+// outputs that overwrote the skb, instead of being dropped.
+func TestInboundUnsentOutputsPassOriginal(t *testing.T) {
+	k := requireBPF(t)
+	pkt := testPackets(t)["ack"]
+	const dna = `\/ [TCP:flags:A]-tamper{TCP:window:replace:1}-| [TCP:flags:A]-tamper{TCP:window:replace:2}-|`
+	inNetnsLo(t, false, func() {
+		s, err := strategy.ParseStrategy(dna)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tg := testTarget(true)
+		tg.Kernel = k
+		d, err := Compile(s.Inbound, tg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		coll := loadDirection(t, d, tg)
+		defer coll.Close()
+		ret, out := runProgram(t, coll.Programs["geneva_gen"], pkt)
+		if ret != uint32(VerdictPass&0xffffffff) {
+			t.Fatalf("verdict %#x, want pass", ret)
+		}
+		if !bytes.Equal(out[14:14+len(pkt)], pkt) {
+			t.Fatalf("passed packet differs from the original:\n got %x\nwant %x", out[14:14+len(pkt)], pkt)
+		}
+		var per [][]byte
+		if err := coll.Maps[string(StatsMap)].Lookup(uint32(0), &per); err != nil {
+			t.Fatal(err)
+		}
+		var failed, errs uint64
+		for _, b := range per {
+			failed += binary.NativeEndian.Uint64(b[8*StatCloneFailed:])
+			errs += binary.NativeEndian.Uint64(b[8*StatErrors:])
+		}
+		if failed != 2 || errs != 1 {
+			t.Fatalf("clone failures %d errors %d, want 2 and 1", failed, errs)
+		}
 	})
 }

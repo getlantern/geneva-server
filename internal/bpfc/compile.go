@@ -235,6 +235,9 @@ func (c *compiler) entry(f strategy.Forest) (*Func, error) {
 				[]Stmt{c.stat(StatTampered, Const(1))})},
 			[]Stmt{c.stat(StatExpanded, Const(1))}),
 		c.stat(StatPacketsOut, nout),
+		// In the map, like mDirty: a stack value would be a constant the
+		// verifier tracks per path.
+		r.mput(mSent, Const(0)),
 		For(lJ, nout, MaxOutputs,
 			CallTo(lRes, fnEmit, lJ),
 			If(Eq(lRes, Const(emitPass)), Return(Const(VerdictPass))),
@@ -244,8 +247,23 @@ func (c *compiler) entry(f strategy.Forest) (*Func, error) {
 				If(Ne(r.mget(mDirty), Const(0)), Return(Const(VerdictDrop))),
 				pass),
 		),
-		Return(Const(VerdictDrop)),
 	)
+	if c.t.Ingress {
+		// Every output was a clone. When none could be sent the connection
+		// would lose the packet: the original goes up the stack instead,
+		// rewritten from slot 0 if an output overwrote the skb.
+		body = append(body,
+			If(Eq(r.mget(mSent), Const(0)),
+				c.stat(StatErrors, Const(1)),
+				If(Ne(r.mget(mDirty), Const(0)),
+					CallTo(lRes, fnWriteOut, Const(slotOrig)),
+					If(Ge(lRes, Const(ErrRuntime)), Return(Const(VerdictDrop))),
+				),
+				Return(Const(VerdictPass)),
+			),
+		)
+	}
+	body = append(body, Return(Const(VerdictDrop)))
 	return &Func{
 		Name:      "geneva_gen",
 		Locals:    int(entryLocals),
@@ -322,7 +340,7 @@ func (c *compiler) emitFunc() *Func {
 			}),
 			r.mput(mCloneDelay, Const(0)),
 			IfElse(Eq(res, Const(0)),
-				[]Stmt{c.stat(StatCloneOK, Const(1))},
+				[]Stmt{c.stat(StatCloneOK, Const(1)), r.mput(mSent, Const(1))},
 				[]Stmt{c.stat(StatCloneFailed, Const(1))}),
 			Return(Const(emitNext)),
 		),
