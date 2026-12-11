@@ -163,13 +163,14 @@ type State struct {
 }
 
 type persistedState struct {
-	Version     int               `json:"version"`
-	ActiveNew   uint32            `json:"active_new_generation,omitempty"`
-	Previous    uint32            `json:"previous_generation,omitempty"`
-	Unsafe      bool              `json:"unsafe"`
-	Failure     string            `json:"integrity_failure,omitempty"`
-	Offloads    *netdev.Original  `json:"offload_original,omitempty"`
-	FQ          bool              `json:"fq_installed,omitempty"`
+	Version   int              `json:"version"`
+	ActiveNew uint32           `json:"active_new_generation,omitempty"`
+	Previous  uint32           `json:"previous_generation,omitempty"`
+	Unsafe    bool             `json:"unsafe"`
+	Failure   string           `json:"integrity_failure,omitempty"`
+	Offloads  *netdev.Original `json:"offload_original,omitempty"`
+	// FQ names the interface whose root fq the controller installed.
+	FQ          string            `json:"fq_interface,omitempty"`
 	Generations []generationState `json:"generations"`
 }
 
@@ -988,6 +989,13 @@ func (c *Controller) ensureFQLocked() error {
 	return nil
 }
 
+func (c *Controller) fqInterfaceLocked() string {
+	if c.fq {
+		return c.cfg.Iface
+	}
+	return ""
+}
+
 func (c *Controller) restoreFQLocked() error {
 	if !c.fq {
 		return nil
@@ -1062,7 +1070,7 @@ func (c *Controller) persistLocked() (retErr error) {
 	}()
 	s := persistedState{
 		Version: persistedStateVersion, ActiveNew: c.activeNew, Previous: c.previous,
-		Unsafe: c.unsafe, Failure: c.failure, Offloads: c.offloads, FQ: c.fq,
+		Unsafe: c.unsafe, Failure: c.failure, Offloads: c.offloads, FQ: c.fqInterfaceLocked(),
 		Generations: make([]generationState, 0, len(c.generations)),
 	}
 	for _, g := range c.generations {
@@ -1178,7 +1186,10 @@ func (c *Controller) loadLocked() (retErr error) {
 	}
 	// Host ownership is kept even when the generations cannot be loaded, so
 	// startup restores what a previous process changed.
-	c.offloads, c.fq = s.Offloads, s.FQ
+	if s.FQ != "" && s.FQ != c.cfg.Iface {
+		return fmt.Errorf("persisted qdisc owner names %q, configured interface is %q", s.FQ, c.cfg.Iface)
+	}
+	c.offloads, c.fq = s.Offloads, s.FQ != ""
 	if len(s.Generations) > c.cfg.MaxGenerations {
 		return fmt.Errorf("adapter state has %d generations, exceeding configured maximum %d", len(s.Generations), c.cfg.MaxGenerations)
 	}

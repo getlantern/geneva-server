@@ -1216,3 +1216,78 @@ func TestRestartStateReadFailureKeepsState(t *testing.T) {
 		t.Fatal("datapath attached after a failed start")
 	}
 }
+
+// TestFQOwnershipNamesInterface pins that fq ownership recorded for one
+// interface is never applied to another: a restart on a different
+// --iface quarantines the state instead of removing that interface's qdisc.
+func TestFQOwnershipNamesInterface(t *testing.T) {
+	h := newHarness(t)
+	h.host.preDisabled = true // no offload ownership, only fq
+	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
+	h.prepare(sleepy)
+	h.activate(sleepy)
+	if !h.host.fq {
+		t.Fatal("fq not installed")
+	}
+	h.cfg.Iface = "eth1"
+	h.restart()
+	if !h.c.State().Unsafe || h.c.State().FQInstalled {
+		t.Fatalf("ownership of eth0's fq accepted on eth1: %+v", h.c.State())
+	}
+	if !h.host.fq {
+		t.Fatal("fq removed by a process configured for another interface")
+	}
+}
+
+func TestSweepAfterCancellationKeepsFlows(t *testing.T) {
+	h := newHarness(t)
+	one := lifecycleArtifact(t, "one", genOneDNA)
+	h.prepare(one)
+	h.activate(one)
+	h.dp.closing[h.id(one)] = 1
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if n, err := h.c.Sweep(ctx); err != nil || n != 0 || h.dp.closing[h.id(one)] != 1 {
+		t.Fatalf("sweep after cancellation: %d, %v; flows %v", n, err, h.dp.closing)
+	}
+}
+
+// TestFQHoldRestartsForANewSleeper pins that a generation that delays
+// packets during fq's hold starts the hold again once it goes: its own
+// delayed packets get the full horizon.
+func TestFQHoldRestartsForANewSleeper(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	retire := func(a adapter.Artifact) {
+		t.Helper()
+		if err := h.c.DeactivateForNewConnections(ctx, a.Identity()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.c.Drain(ctx, a.Identity()); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.c.GarbageCollect(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := lifecycleArtifact(t, "first", sleepDNA)
+	second := lifecycleArtifact(t, "second", `[TCP:flags:SA]-sleep{0.3}-| \/`)
+	h.prepare(first)
+	h.activate(first)
+	retire(first) // the hold starts
+	h.clock = h.clock.Add(bpfc.MaxDelay - time.Second)
+	h.prepare(second)
+	h.activate(second)
+	retire(second) // a new hold starts
+	h.clock = h.clock.Add(2 * time.Second)
+	if _, err := h.c.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !h.host.fq {
+		t.Fatal("fq removed on the first generation's deadline")
+	}
+	h.settle()
+	if h.host.fq {
+		t.Fatal("fq kept after the second hold")
+	}
+}
