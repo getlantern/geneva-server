@@ -2,7 +2,7 @@
 # datacap / httpproxy pattern: a golang builder producing a static binary, then
 # a debian-slim runtime carrying only nftables (for the runtime-owned steering
 # rules) and CA certificates.
-FROM --platform=$BUILDPLATFORM golang:1.25-bookworm AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS builder
 ARG TARGETOS TARGETARCH
 ARG VERSION=""
 ARG COMMIT=""
