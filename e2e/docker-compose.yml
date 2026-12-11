@@ -2,12 +2,12 @@
 #
 #   server  — runs the "proxy" (echo on :8080) plus an unrelated service (:9090)
 #             and owns the network namespace.
-#   sidecar — geneva-server in prod mode, sharing the server's netns, applying a
-#             duplicate strategy to :8080 egress. Holds only CAP_NET_ADMIN and
-#             CAP_NET_RAW.
+#   sidecar — geneva-server in prod mode, sharing the server's netns, attaching
+#             its eBPF datapath to eth0 for :8080. Runs as a non-root UID with
+#             only CAP_BPF, CAP_NET_ADMIN and CAP_PERFMON, as under systemd.
 #   tester  — issues curl/jq assertions against the server and control surface.
-#   probe   — an on-demand container in the server's netns for inspecting the
-#             nftables state after teardown (run via `docker compose run`).
+#   probe   — an on-demand privileged container in the server's netns for
+#             inspecting tcx attachments and offloads (bpftool, ethtool).
 name: geneva-e2e
 
 services:
@@ -30,20 +30,24 @@ services:
       context: ..
       dockerfile: Dockerfile
     image: geneva-e2e/server:latest
-    # Mirror systemd's dedicated non-root UID plus ambient capabilities. The
-    # UID is also the raw-socket nft exclusion; the root-owned proxy is distinct.
     entrypoint:
       - "/usr/bin/setpriv"
       - "--reuid=65534"
       - "--regid=65534"
       - "--clear-groups"
-      - "--inh-caps=+net_admin,+net_raw"
-      - "--ambient-caps=+net_admin,+net_raw"
+      - "--inh-caps=+bpf,+net_admin,+perfmon"
+      - "--ambient-caps=+bpf,+net_admin,+perfmon"
       - "/usr/local/bin/geneva-server"
     network_mode: "service:server"
     cap_add:
+      - BPF
       - NET_ADMIN
-      - NET_RAW
+      - PERFMON
+    # Docker's default seccomp profile admits bpf(2) only with CAP_SYS_ADMIN.
+    security_opt:
+      - seccomp=unconfined
+    volumes:
+      - bpffs:/run/geneva-bpf
     depends_on:
       server:
         condition: service_healthy
@@ -52,9 +56,9 @@ services:
       - "--mode=prod"
       - "--port=8080"
       - "--iface=eth0"
+      - "--bpffs-dir=/run/geneva-bpf/geneva-server"
       - "--control-addr=0.0.0.0:8092"
       - "--adapter-state-file=/tmp/adapter-state.json"
-      - "--reinject-bypass-uid=65534"
 
   tester:
     image: geneva-e2e/echo:latest
@@ -70,6 +74,18 @@ services:
     image: geneva-e2e/echo:latest
     network_mode: "service:server"
     profiles: ["tools"]
-    cap_add:
-      - NET_ADMIN
+    privileged: true
+    volumes:
+      - bpffs:/run/geneva-bpf
     entrypoint: ["sleep", "infinity"]
+
+# A private bpffs instance owned by the sidecar's UID. The volume outlives the
+# sidecar container, so the pinned flow table survives a restart as it does
+# under /sys/fs/bpf on a host.
+volumes:
+  bpffs:
+    driver: local
+    driver_opts:
+      type: bpf
+      device: bpf
+      o: "uid=65534,gid=65534,mode=0700"

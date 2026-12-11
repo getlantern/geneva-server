@@ -1,64 +1,72 @@
 # geneva-server
 
-A privileged sidecar that applies [Geneva](https://censorship.ai) strategies to
-a proxy's connections at the outer IPv4/TCP packet layer, via **NFQUEUE**. It
-runs alongside the proxy, steers only that proxy's TCP traffic, and never touches
-the encrypted payload.
+A sidecar that applies [Geneva](https://censorship.ai) strategies to a proxy's
+connections at the outer IPv4/TCP packet layer, in the kernel. Each strategy is
+compiled to eBPF bytecode and runs at tcx on the proxy's interface. It acts
+only on the proxy's TCP port and never touches the encrypted payload.
 
-It embeds [`getlantern/geneva`](https://github.com/getlantern/geneva) — the
-strategy parser, evaluator, and mutation/crossover operators — and stays fully
-decoupled from the genetic algorithm. Strategy evolution lives in a separate GA
-brain; this sidecar only *applies* a strategy and reports health/overhead.
+It embeds [`getlantern/geneva`](https://github.com/getlantern/geneva) for the
+strategy parser and validator, and stays decoupled from the genetic algorithm.
+Strategy evolution lives in a separate GA brain; this sidecar only *applies* a
+strategy and reports health and overhead.
 
-Scope is **IPv4/TCP only** (no UDP, no IPv6), matching the library.
+Scope is **IPv4/TCP only** (no UDP, no IPv6), matching the library. It needs
+**Linux 6.6 or later** with BTF.
 
 ## How it works
 
 ```text
-        proxy egress (sport=PORT)                     proxy ingress (dport=PORT)
-                  │                                              │
-      ct generation → OUT_Q (bypass)            SYN assigns ct generation
-                  │                              ct generation → IN_Q (bypass)
-                  │                                              │
-                  ▼                                              ▼
-        ┌───────────────────┐                        ┌───────────────────┐
-        │  outbound hook     │                        │  inbound hook      │
-        │  strategy.Apply    │                        │  strategy.Apply    │
-        │  (DirectionOut)    │                        │  (DirectionIn)     │
-        └─────────┬──────────┘                        └─────────┬──────────┘
-    unchanged → ACCEPT                         unchanged → ACCEPT
-    otherwise → DROP original                  dropped   → DROP
-                + reinject 0..N packets         tampered  → overwrite-and-ACCEPT
-                  via dedicated-UID raw socket
+                 tcx ingress / egress on --iface
+                              │
+                     dispatcher (one per direction)
+     clone? ──yes──► apply a clone's delay, pass
+        │
+   IPv4/TCP to/from PORT? ──no──► pass
+        │
+   ingress: count the packet for geneva.censor.inbound_tcp
+        │
+   flow table (pinned LRU hash, 4-tuple → generation)
+     inbound SYN: assign the active generation
+     no entry: pass (the flow predates activation or was evicted)
+        │
+   tail call ──► generation program (compiled per strategy and direction)
+                   triggers → matched trees → outputs
+                   first output in place, the rest as clones; or drop
 ```
 
-- **Connection generations.** An original inbound SYN is assigned the active
-  immutable engine generation in kernel conntrack state. Every queue rule
-  requires that mark, and NFQUEUE conntrack metadata supplies it to both
-  directions without changing the packet's routing mark, so a connection cannot
-  switch strategy halfway through. Unmarked flows which predate activation
-  never match even when a new strategy widens its scope.
-- **Two queues, one per direction.** The nftables rules send egress to the
-  out-queue and ingress to the in-queue, so each callback knows its direction
-  unambiguously — no per-packet inference.
-- **Outbound** packets can fan out (`duplicate`/`fragment`) or change size
-  (`tamper`), which an in-queue verdict cannot express, so a matched outbound
-  packet is **dropped and its replacements reinjected** through a raw socket. The
-  socket retains the packet's exact routing `SO_MARK`; an nftables `meta skuid`
-  exclusion for the dedicated sidecar UID breaks the reinjection loop without
-  changing the initial policy-route lookup.
-- **Inbound** is single-in/single-out (branching is rejected at parse time), so
-  it is handled with the in-queue verdict alone: accept, drop, or
-  overwrite-and-accept.
-- **Checksums / sequence fields** are recomputed by the library (its centralized
-  checksum helpers), which also preserves fields a strategy *intentionally*
-  corrupts. The runtime reinjects those bytes verbatim and never clobbers them.
-- **Fail-open.** The queue rules use `bypass` when no listener is bound, and
-  queue startup requires a kernel-acknowledged `NFQA_CFG_F_FAIL_OPEN` setting
-  so a bound but full queue accepts new arrivals. Userspace ENOBUFS events are
-  reported as unknown outcomes, never mislabeled as accepted.
-- **No stale rules.** All rules live in one dedicated table that is created on
-  start and deleted on stop; deleting the table removes everything atomically.
+- **Compiled strategies.** `internal/bpfc` lowers a strategy's forest for one
+  direction into BPF bytecode in Go (cilium/ebpf `asm`; no clang). Triggers,
+  tampers (including options and `load`), `duplicate`, TCP segmentation and IP
+  fragmentation, `drop`, `send` and outbound `sleep` reproduce the library's
+  `strategy.Apply` byte for byte; `make test-bpf` checks that differentially
+  against the library for every strategy in `geneva.Strategies`. Strategies
+  the datapath cannot run (inbound `sleep`, more than 16 outputs per packet)
+  are rejected at validate and prepare time.
+- **Connection generations.** A strategy is loaded as an immutable generation
+  with its own programs, gas counters and statistics. The inbound dispatcher
+  assigns the active generation to a connection when it sees the client's SYN,
+  in the same program run that reads which generation is active, so a
+  connection never switches strategy halfway through. A SYN retransmission with
+  the same ISN keeps its generation. Connections that predate activation have
+  no entry and are never processed, even when a new strategy widens its scope.
+- **Several outputs.** The first output replaces the packet in place; every
+  other output is a `bpf_clone_redirect` back through the same hook, tagged so
+  the dispatcher lets it pass. Inbound clones are redirected with
+  `BPF_F_INGRESS`.
+- **Sleep** sets the packet's delivery time (EDT). Only the `fq` qdisc honours
+  it, so while a generation that sleeps is serving, the controller installs
+  `fq` as the root qdisc if the root does not already honour delivery times,
+  and removes it afterwards.
+- **Checksums** follow the library: it recomputes them after every edit and
+  leaves a checksum a strategy tampers alone. Egress packets with a pending
+  checksum offload are finished in the program so the kernel's own fold puts
+  exactly the library's value on the wire.
+- **Fail-open.** A packet the program cannot handle (an oversized skb, a
+  verifier-bounded loop running out) passes untouched and is counted as an
+  error. When the process exits for any reason, its tcx links close with it
+  and traffic passes unprocessed; the flow table stays pinned under
+  `--bpffs-dir`, so after a restart open connections continue on their
+  generation.
 
 ## Modes
 
@@ -86,8 +94,8 @@ sudo geneva-server run \
   --control-addr=127.0.0.1:8092
 ```
 
-Requires `CAP_NET_ADMIN` + `CAP_NET_RAW`, `nft`, and `ethtool`. Production
-requires `--iface` so controller-owned offload changes remain restorable.
+Requires `CAP_BPF`, `CAP_NET_ADMIN` and `CAP_PERFMON`, a bpffs mount, and
+`ethtool`.
 See [`deploy/`](deploy/) for the systemd unit and provisioning notes, and
 `--help` for the full flag set.
 
@@ -103,10 +111,10 @@ box. Everything else is exported as metrics (below).
 | `GET /v1/adapter/descriptor` | both | numeric protocol/schema versions, engine compatibility `runtime_version`, and bounded capabilities |
 | `POST /v1/adapter/verify` | both | validate an artifact and immutable identity without mutation |
 | `POST /v1/adapter/prepare` | both | persist an identity-bound deployment (256 KiB decoded artifact limit) |
-| `POST /v1/adapter/activate-for-new-connections` | both | assign future SYNs to a prepared artifact after union staging |
+| `POST /v1/adapter/activate-for-new-connections` | both | assign future SYNs to a prepared artifact |
 | `POST /v1/adapter/deactivate-for-new-connections` | both | identity-fenced stop of new-SYN assignment |
 | `GET /v1/adapter/status` | both | generic active/prepared/draining identities, bounded drain counts, per-artifact activity counters and the steered port |
-| `POST /v1/adapter/drain` | both | bounded conntrack count for an artifact identity |
+| `POST /v1/adapter/drain` | both | live connections still on an artifact's generation, from the flow table |
 | `POST /v1/adapter/garbage-collect` | both | identity keep-set GC of zero-flow generations |
 | `POST /v1/adapter/rollback` | both | restage/reactivate a complete previous-known-good artifact |
 
@@ -116,34 +124,29 @@ private interface (see [`deploy/`](deploy/)).
 The exact numeric v1 wire schema, identity preconditions, and retry semantics
 are in [`docs/adapter-v1.md`](docs/adapter-v1.md).
 
-### Generation and mark invariants
+### Generations and the flow table
 
-Geneva formally reserves conntrack bits `0xfffff000` as `0x67GGGxxx`, where
-`GGG` is generation 1..4095 and the low 12 bits are preserved. The repository
-audit found Lantern's `0x438`/1088 TPROXY marks and phost policy-routing marks
-(745 and following) are packet marks today, with no `CONNMARK` save/restore;
-coexistence is nevertheless intentional. SYN assignment preserves every bit
-outside Geneva's mask. NFQUEUE supplies the
-generation directly as conntrack metadata, so dispatch never mutates the skb
-mark and downstream exact `fwmark 0x438`/`0x440` rules still match. Raw
-reinjection uses NFQUEUE's original packet mark exactly. A foreign connmark with nonzero
-reserved bits is never overwritten or steered. IDs are not reused while
-present; reuse is allowed only after authoritative zero-flow GC.
+Generation IDs are 1..4095. The flow table is a BPF LRU hash keyed by the
+connection's 4-tuple, holding its generation, the client's ISN, FIN/RST bits
+and the time it last saw a packet (`--flow-table-size` entries, 262144 by
+default). A connection evicted from a full table passes unprocessed from then
+on; it is never given another generation's strategy.
 
-Activation uses two complete nft transactions. The first verifies and installs
-the union of old and candidate generation scopes while SYN assignment still
-names the old generation. The second changes only the new-SYN assignment. Thus
-no packet can be assigned before its immutable engine and rules are live. The
-state needed to reconstruct every live engine is atomically persisted and
-file/directory-synced at `--adapter-state-file` before either transaction. Every
-restart which sees active intent first reinstalls the neutral boundary and
-sweeps unowned conntracks before restoring assignment, then flips directly from
-neutral+full-union to active+full-union without an unassigned gap. Unknown orphaned
-namespace marks disable new assignment and fail open rather than being applied
-to the wrong DNA. First activation temporarily neutral-marks both existing
-relevant conntracks and SYNs arriving during the sweep before flipping
-assignment, so a pre-activation half-open SYN retransmission cannot cross the
-boundary.
+A connection counts towards its generation's drain until it is reset, both
+sides have sent FIN, it has been half-closed and silent for two minutes, or it
+has been silent for `--drain-idle-timeout`. A periodic sweep removes ended
+flows and flows of unloaded generations. Garbage collection unloads a
+generation's programs only once none of its connections is live, and removes
+its remaining entries, so a reused ID never inherits flows.
+
+Activation loads nothing: preparing a generation compiles and verifies its
+programs and installs them in the dispatchers' program arrays, and activation
+changes the one value the inbound dispatcher reads. The state needed to rebuild
+every generation is atomically persisted and file/directory-synced at
+`--adapter-state-file` before activation. A restart recompiles every generation
+from that state, refills the program arrays, and reattaches; between the two
+processes traffic passes unprocessed. A second process cannot attach over the
+same `--bpffs-dir`: the directory is held under an exclusive lock.
 
 The descriptor's `runtime_version` is the engine compatibility version
 (`adapter.RuntimeVersionGeneva`), independent of the package version that
@@ -151,23 +154,12 @@ The descriptor's `runtime_version` is the engine compatibility version
 (grammar, engine semantics, action behavior); see
 [docs/adapter-v1.md](docs/adapter-v1.md).
 
-State v2 retains the artifact's exact protocol, schema, and required runtime
+State retains the artifact's exact protocol, schema, and required runtime
 metadata and revalidates it against the installed descriptor before restart
-activation. Corrupt, incompatible, or metadata-less v1 state is durably
-quarantined; the sidecar stays inactive/unsafe and reports unhealthy while the
-loopback lifecycle remains available. A newer t8 desired snapshot remediates via
-the ordinary `Prepare` → `Verify` → `ActivateForNewConnections` sequence after
-Geneva freshly verifies neutral kernel state and snapshots conntrack. The proof
-is never persisted; Prepare can repeat it in the same process after a transient
-startup proof failure or completed integrity reconciliation. Prepare and Verify
-keep health unsafe, and only successful safe activation clears it. Orphan
-generation IDs remain reserved and never enter union rules. Every integrity
-signal advances a process-local fault epoch, including signals received before a
-recovery guard is armed. Recovery reconstructs and verifies every retained live
-engine against durable DNA before the epoch can be cleared. An absent-artifact
-rollback likewise allocates only an ID proven zero-flow by a fresh authoritative
-snapshot. Production authoritative mode requires a nonempty
-`--adapter-state-file`.
+activation. Corrupt or incompatible state is durably quarantined; the sidecar
+stays inactive and reports unhealthy while the loopback lifecycle remains
+available, and the next successful activation clears it. Production
+authoritative mode requires a nonempty `--adapter-state-file`.
 
 The lifecycle status exposes only the canonical artifact digest: bare lowercase
 64-character SHA-256 hex. Raw DNA is retained only in the mode-0600 reconstruction file; it is never added to lifecycle status, logs, or
@@ -195,13 +187,13 @@ per-candidate label would leak it and make cardinality track population size.
 
 | Metric                        | Attributes            | Meaning                                        |
 | ----------------------------- | --------------------- | ---------------------------------------------- |
-| `geneva.engine.packets_in/out`, `geneva.engine.bytes_in/out` | — | volume through the engine |
+| `geneva.engine.packets_in/out`, `geneva.engine.bytes_in/out` | — | volume through the generation programs |
 | `geneva.engine.outcomes`      | `geneva.outcome`      | unchanged / dropped / tampered / expanded      |
 | `geneva.engine.packet_overhead`, `geneva.engine.byte_overhead` | — | fan-out and expansion ratios |
-| `geneva.engine.errors`        | —                     | decode / apply failures (each one failed open) |
+| `geneva.engine.errors`        | —                     | packets passed after a failure, and outputs that failed to emit |
 | `geneva.runtime.verdicts`     | `geneva.verdict`      | accepted / dropped / modified                  |
-| `geneva.runtime.reinjections` | `geneva.reinjection`  | raw-socket reinjection ok / failed             |
-| `geneva.strategy_swaps`       | —                     | in-place strategy replacements                 |
+| `geneva.runtime.reinjections` | `geneva.reinjection`  | clone outputs emitted ok / failed              |
+| `geneva.strategy_swaps`       | —                     | activations that replaced an active generation |
 | `geneva.uptime`               | —                     | seconds since start                            |
 | `geneva.censor.inbound_tcp`   | `geneva.tcp_event`    | inbound TCP by flags/payload — see below       |
 
@@ -213,9 +205,10 @@ the client sees a dial failure, indistinguishable from never having dialled,
 from a routing fault, or from going offline. Silence is not evidence.
 
 The box sees the censor's work directly. `geneva.censor.inbound_tcp` counts
-inbound TCP packets on the steered port by `geneva.tcp_event` (`syn`, `rst`,
+inbound TCP packets on the proxy's port by `geneva.tcp_event` (`syn`, `rst`,
 `fin`, `ack_only`, `data`, plus `fragment` for non-initial IPv4 fragments and
-`undecodable` for headers that could not be read), so the `syn`-versus-`data`
+`undecodable` for headers that could not be read), counted in per-CPU BPF
+counters by the inbound dispatcher whether or not a strategy is active, so the `syn`-versus-`data`
 ratio per market is a usable estimate of the box's IP having been burned — and clean test-box IP
 supply is the binding cost of GA exploration, so that estimate is what an
 adaptive exploration posture budgets against. Injected resets show up as `rst`.
@@ -224,9 +217,9 @@ Every inbound packet increments exactly one bucket — fragments and unreadable
 headers included — so the counts sum to everything observed and a ratio between
 two of them means what it appears to mean. `fragment` is worth watching in its
 own right: inbound fragmentation is a censor evasion and a middlebox behaviour,
-not something a normal proxy flow produces. A nonzero `undecodable` means the
-steering rules are delivering something other than IPv4/TCP, not that a censor
-did anything.
+not something a normal proxy flow produces. A non-initial fragment carries no
+port, so `fragment` counts every inbound TCP fragment on the interface. A
+nonzero `undecodable` means a TCP header too short or truncated to read.
 
 The classifier is deliberately stateless — no per-flow table. Tracking handshake
 completion by 4-tuple would be a strictly better signal but means unbounded
@@ -237,7 +230,9 @@ needs nothing but the current packet's header.
 
 ```console
 make build       # static binary → bin/geneva-server
-make test        # unit + packet-level tests (root-gated nftables test self-skips)
+make test        # unit tests (root-gated BPF tests self-skip)
+make test-bpf    # verifier, differential and veth datapath tests (sudo)
+make bench       # per-packet run time of compiled programs (sudo)
 make test-race   # with the race detector
 make e2e         # full docker-networking end-to-end (see e2e/)
 make docker      # build the deployable image
@@ -251,5 +246,5 @@ sudo GENEVA_KERNEL_INTEGRATION=1 go test ./e2e -run TestKernelGenerationLifecycl
 
 The [`e2e/`](e2e/) suite stands up a proxy + sidecar + client over real Docker
 networking and asserts the acceptance criteria: normal service survives a valid
-strategy, only the intended port is steered, and no nftables rules leak on
+strategy, only the intended port is processed, and nothing stays attached after
 shutdown.

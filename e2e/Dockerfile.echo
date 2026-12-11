@@ -8,10 +8,10 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -o /out/echo ./e2e/echo
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN set -ex \
     && apt-get update \
-    && apt-get install -y --no-install-recommends curl jq ca-certificates conntrack iproute2 nftables ethtool \
+    && apt-get install -y --no-install-recommends curl jq ca-certificates iproute2 ethtool bpftool \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/echo /usr/local/bin/echo
 COPY e2e/entrypoint-server.sh /usr/local/bin/entrypoint-server.sh

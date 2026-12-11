@@ -1,7 +1,7 @@
 # Build/runtime image for the geneva-server sidecar. Mirrors the lantern-box /
 # datacap / httpproxy pattern: a golang builder producing a static binary, then
-# a debian-slim runtime carrying only nftables (for the runtime-owned steering
-# rules) and CA certificates.
+# a debian-slim runtime carrying only ethtool (for NIC offload ownership) and
+# CA certificates.
 FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS builder
 ARG TARGETOS TARGETARCH
 ARG VERSION=""
@@ -12,7 +12,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 
-# Pure-Go build (netlink + gopacket layers need no cgo), so the binary is static
+# Pure-Go build (cilium/ebpf and netlink need no cgo), so the binary is static
 # and runs on the slim runtime unchanged across architectures.
 ENV CGO_ENABLED=0
 ENV GOOS=$TARGETOS
@@ -24,7 +24,7 @@ RUN go build -trimpath \
 FROM debian:bookworm-slim
 RUN set -ex \
     && apt-get update \
-    && apt-get install -y --no-install-recommends nftables ethtool ca-certificates \
+    && apt-get install -y --no-install-recommends ethtool ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/geneva-server /usr/local/bin/geneva-server
 ENTRYPOINT ["/usr/local/bin/geneva-server"]
