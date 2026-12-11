@@ -6,8 +6,9 @@ import (
 	"github.com/getlantern/geneva/strategy"
 )
 
-// DefaultOutputs is the number of output slots the datapath reserves per
-// CPU: the most packets one input can become.
+// DefaultOutputs is the number of packet buffers the datapath reserves per
+// CPU for the copies a strategy edits. The number of packets one input can
+// become is MaxOutputs; outputs that send the original need no buffer.
 const DefaultOutputs = 16
 
 // Check compiles both directions of a strategy for a nominal Ethernet

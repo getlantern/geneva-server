@@ -2,6 +2,7 @@ package bpfc
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"net"
 	"testing"
@@ -93,7 +94,10 @@ func libraryApply(t *testing.T, s *strategy.Strategy, pkt []byte, dir strategy.D
 // over the first k payload bytes, and the checksum covers that damage. The
 // compiled datapath keeps the payload, so got may differ from want in one
 // run of k bytes right after the header, where want repeats the k bytes
-// before it, and in a TCP checksum that is valid for got.
+// before it, and in the TCP checksum, which must be valid in both: the
+// library computed want's over its damaged bytes, and a strategy that
+// tampers the checksum is never excused. Without a damaged run there is
+// nothing to excuse.
 func aliasEquivalent(got, want []byte) bool {
 	if len(got) != len(want) || len(got) < 40 || got[9] != 6 {
 		return false
@@ -110,13 +114,14 @@ func aliasEquivalent(got, want []byte) bool {
 		last = i
 	}
 	if first < 0 {
-		return tcpChecksum(got, ihl) == 0
+		return false
 	}
 	k := last - first + 1
 	if first < ihl+20+k || k > 40 {
 		return false
 	}
-	return bytes.Equal(want[first:last+1], want[first-k:first]) && tcpChecksum(got, ihl) == 0
+	return bytes.Equal(want[first:last+1], want[first-k:first]) &&
+		tcpChecksum(got, ihl) == 0 && tcpChecksum(want, ihl) == 0
 }
 
 // tcpChecksum returns the folded one's complement sum of the TCP segment
@@ -283,4 +288,22 @@ func tailZero(b []byte) bool {
 		}
 	}
 	return true
+}
+
+// TestAliasEquivalentNeedsDamage pins that the alias exception never
+// excuses a checksum-only difference: a strategy that tampers the checksum
+// must reproduce the library's value exactly.
+func TestAliasEquivalentNeedsDamage(t *testing.T) {
+	valid := testPacket(t, "A", nil, []byte("payload"))
+	ihl := int(valid[0]&0xf) * 4
+	binary.BigEndian.PutUint16(valid[ihl+16:], 0)
+	binary.BigEndian.PutUint16(valid[ihl+16:], tcpChecksum(valid, ihl))
+	if tcpChecksum(valid, ihl) != 0 {
+		t.Fatal("test packet checksum is not valid")
+	}
+	bogus := append([]byte(nil), valid...)
+	bogus[ihl+16] ^= 0x12
+	if aliasEquivalent(valid, bogus) {
+		t.Fatal("a valid checksum excused for the library's tampered one")
+	}
 }

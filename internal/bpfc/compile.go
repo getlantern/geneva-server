@@ -54,6 +54,10 @@ const CloneTag = 0x6765
 const (
 	MaxOutputs = 64 // packets one input can become, across all trees
 	MaxTrees   = 64
+	// MaxDelay bounds the delay one packet's sleeps can add up to. fq drops
+	// a packet whose delivery time lies beyond its horizon, 10 seconds by
+	// default.
+	MaxDelay = 10 * time.Second
 )
 
 // ErrUnsupported reports a strategy the datapath cannot run.
@@ -95,6 +99,9 @@ type compiler struct {
 	sends    int
 	gas      int
 	delay    bool
+	// maxDelay is what every sleep in the forest adds up to: the delay is
+	// one per-packet total that all matched trees and branches add to.
+	maxDelay time.Duration
 }
 
 // Entry function locals.
@@ -176,6 +183,7 @@ func (c *compiler) entry(f strategy.Forest) (*Func, error) {
 		r.mput(mDirty, Const(0)),
 		r.mput(mNOut, Const(0)),
 		r.mput(mDelay, Const(0)),
+		r.mput(mOrigPrep, Const(0)),
 	)
 	for i, at := range f {
 		var tree []Stmt
@@ -190,21 +198,38 @@ func (c *compiler) entry(f strategy.Forest) (*Func, error) {
 		}
 		body = append(body, If(Ne(And(r.mget(mMatched), Const(1<<uint(i))), Const(0)), tree...))
 	}
+	if c.maxDelay > MaxDelay {
+		return nil, fmt.Errorf("%w: the strategy's sleeps can delay a packet %v (max %v, fq's default horizon)",
+			ErrUnsupported, c.maxDelay, MaxDelay)
+	}
 	if c.sends > MaxOutputs {
 		return nil, fmt.Errorf("%w: the strategy can emit %d packets for one input (max %d)",
 			ErrUnsupported, c.sends, MaxOutputs)
 	}
 	nout := r.mget(mNOut)
+	out0 := Load8(r.mm(mOut))
 	body = append(body,
+		// A single output is unchanged when it is the original, or a copy
+		// that ended up byte for byte the same (a tamper that wrote the
+		// value already there). Compared before output preparation rewrites
+		// checksum fields.
+		Set(lOld, Const(1)),
+		If(AndC(Eq(nout, Const(1)), Ne(out0, Const(slotOrig))), CallTo(lOld, fnSame, out0)),
 		// Phase one is done: every output is computed and nothing has been
 		// emitted, so an error so far still leaves the packet untouched.
+		// Slot 0 is the only slot several outputs can name; it is prepared
+		// once.
 		For(lJ, nout, MaxOutputs,
-			CallTo(lRes, fnPrepOut, Load8(r.mmAt(Add(Const(mOut), lJ)))),
-			If(Ge(lRes, Const(ErrRuntime)), c.stat(StatErrors, Const(1)), pass),
+			Set(lP, Load8(r.mmAt(Add(Const(mOut), lJ)))),
+			If(OrC(Ne(lP, Const(slotOrig)), Eq(r.mget(mOrigPrep), Const(0))),
+				If(Eq(lP, Const(slotOrig)), r.mput(mOrigPrep, Const(1))),
+				CallTo(lRes, fnPrepOut, lP),
+				If(Ge(lRes, Const(ErrRuntime)), c.stat(StatErrors, Const(1)), pass),
+			),
 		),
 		If(Eq(nout, Const(0)), c.stat(StatDropped, Const(1)), Return(Const(VerdictDrop))),
 		IfElse(Eq(nout, Const(1)),
-			[]Stmt{IfElse(Eq(Load8(r.mm(mOut)), Const(slotOrig)),
+			[]Stmt{IfElse(Ne(lOld, Const(0)),
 				[]Stmt{c.stat(StatUnchanged, Const(1))},
 				[]Stmt{c.stat(StatTampered, Const(1))})},
 			[]Stmt{c.stat(StatExpanded, Const(1))}),
@@ -343,6 +368,7 @@ func (c *compiler) eval(a actions.Action, work int32) ([]Stmt, error) {
 			return nil, fmt.Errorf("%w: sleep cannot delay inbound packets at TC ingress", ErrUnsupported)
 		}
 		c.delay = true
+		c.maxDelay += a.Duration
 		out := []Stmt{c.rt.mput(mDelay, Add(c.rt.mget(mDelay), Const(uint64(a.Duration/time.Nanosecond))))}
 		child, err := c.eval(a.Action, work)
 		return append(out, child...), err

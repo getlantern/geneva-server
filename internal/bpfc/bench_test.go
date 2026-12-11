@@ -34,7 +34,7 @@ func BenchmarkGeneration(b *testing.B) {
 				b.Fatal(err)
 			}
 			prog := loadDirection(b, d, tg).Programs["geneva_gen"]
-			// Outputs past the first are clones, which test_run cannot
+			// Outputs before the last are clones, which test_run cannot
 			// deliver; the run still pays for building them.
 			b.ResetTimer()
 			_, per, err := prog.Benchmark(frame, b.N, b.ResetTimer)

@@ -62,6 +62,27 @@ func TestCompileRejectsInboundSleep(t *testing.T) {
 	}
 }
 
+func TestCompileRejectsDelayBeyondHorizon(t *testing.T) {
+	for dna, ok := range map[string]bool{
+		`[TCP:flags:SA]-sleep{10}-| \/`:                         true,
+		`[TCP:flags:SA]-sleep{10.5}-| \/`:                       false,
+		`[TCP:flags:SA]-duplicate(sleep{6},sleep{6})-| \/`:      false,
+		`[TCP:flags:SA]-sleep{6}-| [TCP:flags:S]-sleep{6}-| \/`: false,
+	} {
+		st, err := strategy.ParseStrategy(dna)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = Compile(st.Outbound, testTarget(false))
+		if ok && err != nil {
+			t.Errorf("%s: %v", dna, err)
+		}
+		if !ok && !errors.Is(err, ErrUnsupported) {
+			t.Errorf("%s: got %v, want ErrUnsupported", dna, err)
+		}
+	}
+}
+
 func TestCompileRejectsTooManyBuffers(t *testing.T) {
 	st, err := strategy.ParseStrategy(`[TCP:flags:PA]-fragment{tcp:-1:True}(fragment{tcp:-1:True}(fragment{tcp:-1:True}(fragment{tcp:-1:True}(fragment{tcp:-1:True}(fragment{tcp:-1:True}(fragment{tcp:-1:True}(fragment{tcp:-1:True}(fragment{tcp:-1:True},),),),),),),),)-| \/`)
 	if err != nil {

@@ -39,6 +39,7 @@ const (
 	fnFragTCP   = "g_frag_tcp"
 	fnFragIP    = "g_frag_ip"
 	fnPrepOut   = "g_prep_out"
+	fnSame      = "g_same"
 	fnWriteOut  = "g_writeout"
 )
 
@@ -95,7 +96,7 @@ func (r rt) Funcs() []*Func {
 	return []*Func{
 		r.decode(), r.optStep(), r.optNext(), r.optFind(), r.csum(), r.ipcsum(), r.tcpcsum(), r.move(), r.copy(),
 		r.rand(), r.load(), r.tcpPrep(), r.tcpOpt(), r.tcpFinish(), r.ipPrep(),
-		r.ipFinish(), r.fragTCP(), r.fragIP(), r.prepOut(), r.writeOut(),
+		r.ipFinish(), r.fragTCP(), r.fragIP(), r.prepOut(), r.writeOut(), r.same(),
 	}
 }
 
@@ -432,6 +433,30 @@ func (r rt) copy() *Func {
 		r.put(dst, sFlags, r.get(src, sFlags)),
 		CallTo(res, fnMove, Or(dst, Shl(src, Const(8))), Const(0), Const(0), n),
 		ifErr(res),
+	}}
+}
+
+// same reports whether a slot holds exactly the packet in slot 0: 1 if so,
+// else 0.
+func (r rt) same() *Func {
+	const (
+		s Local = iota
+		n
+		i
+		nLocals
+	)
+	words := int(r.t.Layout.SlotSize) / 8
+	return &Func{Name: fnSame, Params: 1, Locals: int(nLocals), Body: []Stmt{
+		Set(s, Param(1)),
+		Set(n, r.get(s, sLen)),
+		If(Ne(n, r.get(Const(slotOrig), sLen)), Return(Const(0))),
+		For(i, Shr(n, Const(3)), words,
+			If(Ne(LoadN(r.pk(s, Shl(i, Const(3))), 8), LoadN(r.pk(Const(slotOrig), Shl(i, Const(3))), 8)),
+				Return(Const(0)))),
+		For(i, And(n, Const(7)), 7,
+			If(Ne(Load8(r.pk(s, Add(And(n, Const(^uint64(7))), i))), Load8(r.pk(Const(slotOrig), Add(And(n, Const(^uint64(7))), i)))),
+				Return(Const(0)))),
+		Return(Const(1)),
 	}}
 }
 

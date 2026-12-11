@@ -95,6 +95,7 @@ const (
 	mMatched    = 192 // bitmask of matched trees
 	mFull       = 200 // the whole original packet is loaded and normalized
 	mBadOpt     = 208 // offset in slot H of an option entry that failed to parse
+	mOrigPrep   = 216 // slot 0 is prepared for output
 	mSample     = 256 // canary sample staging (up to 256 bytes)
 )
 
