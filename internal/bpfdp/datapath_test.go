@@ -451,6 +451,23 @@ func TestDatapathFlowsSurviveReopen(t *testing.T) {
 	if counts[1] != 1 {
 		t.Fatalf("pinned flows after reopen: %v", counts)
 	}
+	// Unload keeps the pinned flow for a later load of the generation.
+	if err := d2.Unload(1); err != nil {
+		t.Fatal(err)
+	}
+	if counts, err := d2.Retained(); err != nil || counts[1] != 1 {
+		t.Fatalf("retained after unload: %v, %v", counts, err)
+	}
+	load(t, d2, 1, `[TCP:flags:PA]-duplicate-| \/`)
+	// A reset flow no longer counts as live but is still retained.
+	setFlowFlags(t, d2, bpfc.FlowRST)
+	if counts, _ := d2.FlowCounts(0); counts[1] != 0 {
+		t.Fatalf("reset flow counted live: %v", counts)
+	}
+	if counts, err := d2.Retained(); err != nil || counts[1] != 1 {
+		t.Fatalf("reset flow not retained: %v, %v", counts, err)
+	}
+	setFlowFlags(t, d2, 0)
 	sn := r.sniff()
 	echo(t, c, "reattached")
 	data := 0
@@ -561,5 +578,29 @@ func TestDatapathBulkFullSegments(t *testing.T) {
 	}
 	if min := uint64(len(payload) / 1448); cnt.Tampered < min {
 		t.Fatalf("tampered %d segments, want at least %d", cnt.Tampered, min)
+	}
+}
+
+// setFlowFlags sets the flags of every flow table entry.
+func setFlowFlags(t *testing.T, d *Datapath, v uint32) {
+	t.Helper()
+	key := make([]byte, bpfc.FlowKeySize)
+	val := make([]byte, bpfc.FlowValueSize)
+	var keys [][]byte
+	it := d.flows.Iterate()
+	for it.Next(&key, &val) {
+		keys = append(keys, append([]byte(nil), key...))
+	}
+	if err := it.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range keys {
+		if err := d.flows.Lookup(k, val); err != nil {
+			t.Fatal(err)
+		}
+		binary.NativeEndian.PutUint32(val[bpfc.FlowFlags:], v)
+		if err := d.flows.Put(k, val); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
