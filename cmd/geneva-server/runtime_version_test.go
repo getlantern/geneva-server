@@ -29,6 +29,7 @@ func (m *memDatapath) Load(id uint32, _ *strategy.Strategy) error {
 func (m *memDatapath) Remove(id uint32) error                         { delete(m.loaded, id); return nil }
 func (m *memDatapath) SetActive(id uint32) error                      { m.active = id; return nil }
 func (*memDatapath) Delays(uint32) bool                               { return false }
+func (m *memDatapath) Unload(id uint32) error                         { delete(m.loaded, id); return nil }
 func (*memDatapath) FlowCounts(time.Duration) (map[uint32]int, error) { return map[uint32]int{}, nil }
 func (*memDatapath) Counters(uint32) (bpfdp.Counters, bool, error) {
 	return bpfdp.Counters{}, true, nil

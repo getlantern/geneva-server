@@ -56,16 +56,23 @@ type fakeDatapath struct {
 	swept     int
 	events    []string
 	loadErr   error
+	loadFail  map[uint32]error // per generation, after loadErr
 	activeErr error
 }
 
 func newFakeDatapath() *fakeDatapath {
-	return &fakeDatapath{loaded: map[uint32]*strategy.Strategy{}, flows: map[uint32]int{}, idle: map[uint32]int{}, counters: map[uint32]bpfdp.Counters{}}
+	return &fakeDatapath{
+		loaded: map[uint32]*strategy.Strategy{}, flows: map[uint32]int{}, idle: map[uint32]int{},
+		counters: map[uint32]bpfdp.Counters{}, loadFail: map[uint32]error{},
+	}
 }
 
 func (f *fakeDatapath) Load(id uint32, s *strategy.Strategy) error {
 	if f.loadErr != nil {
 		return f.loadErr
+	}
+	if err := f.loadFail[id]; err != nil {
+		return err
 	}
 	if f.loaded[id] != nil {
 		return fmt.Errorf("generation %d is already loaded", id)
@@ -86,6 +93,15 @@ func (f *fakeDatapath) Remove(id uint32) error {
 	delete(f.flows, id)
 	delete(f.idle, id)
 	f.events = append(f.events, fmt.Sprintf("remove %d", id))
+	return nil
+}
+
+func (f *fakeDatapath) Unload(id uint32) error {
+	if f.loaded[id] == nil {
+		return nil
+	}
+	delete(f.loaded, id)
+	f.events = append(f.events, fmt.Sprintf("unload %d", id))
 	return nil
 }
 
@@ -142,6 +158,7 @@ func (f *fakeDatapath) Sweep() (int, error) {
 			delete(f.flows, id)
 		}
 	}
+
 	f.swept++
 	return n, nil
 }
@@ -977,5 +994,84 @@ func TestCanceledContextChangesNothing(t *testing.T) {
 	}
 	if len(h.dp.loaded) != 0 {
 		t.Fatal("canceled prepare loaded a generation")
+	}
+}
+
+// TestRestartOperationalFailureChangesNothing pins that a start that fails
+// for an operational reason, and the shutdown after it, leave the state
+// file, every generation's pinned flows and the host settings the state
+// records as they were, so a later start resumes them.
+func TestRestartOperationalFailureChangesNothing(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
+	two := lifecycleArtifact(t, "two", genTwoDNA)
+	h.prepare(sleepy)
+	h.activate(sleepy)
+	h.prepare(two)
+	h.activate(two)
+	idOne, idTwo := h.id(sleepy), h.id(two)
+	h.dp.flows[idOne], h.dp.flows[idTwo] = 2, 3
+	if !h.host.offloadsOff || !h.host.fq {
+		t.Fatalf("host settings not applied: offloads off %v fq %v", h.host.offloadsOff, h.host.fq)
+	}
+	before, err := os.ReadFile(h.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The second generation fails to load after the first loaded.
+	flows := h.dp.flows
+	h.dp = newFakeDatapath()
+	h.dp.flows = flows
+	h.dp.loadFail[idTwo] = errors.New("cannot allocate memory")
+	h.cfg.Datapath = h.dp
+	h.c = New(h.cfg, nil)
+	if err := h.c.Start(ctx); err == nil {
+		t.Fatal("start succeeded with a generation that failed to load")
+	}
+	if err := h.c.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(h.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf("state changed:\n%s\nwant\n%s", after, before)
+	}
+	if h.dp.flows[idOne] != 2 || h.dp.flows[idTwo] != 3 {
+		t.Fatalf("flows changed: %v", h.dp.flows)
+	}
+	if !h.host.offloadsOff || !h.host.fq {
+		t.Fatalf("host settings restored for generations still recorded: offloads off %v fq %v", h.host.offloadsOff, h.host.fq)
+	}
+	for _, e := range h.dp.events {
+		if strings.HasPrefix(e, "remove") || e == "attach" {
+			t.Fatalf("failed start ran %q: %v", e, h.dp.events)
+		}
+	}
+	if err := h.c.Prepare(ctx, lifecycleArtifact(t, "late", genOneDNA)); err == nil {
+		t.Fatal("prepare accepted after a failed start")
+	}
+
+	delete(h.dp.loadFail, idTwo)
+	h.start()
+	if h.dp.active != idTwo || h.c.State().Unsafe || len(h.dp.loaded) != 2 {
+		t.Fatalf("recovery: active %d loaded %d state %+v", h.dp.active, len(h.dp.loaded), h.c.State())
+	}
+}
+
+func TestRejectedLoadIsInvalidArtifact(t *testing.T) {
+	h := newHarness(t)
+	h.dp.loadErr = fmt.Errorf("%w: verifier", bpfdp.ErrRejected)
+	err := h.c.Prepare(context.Background(), lifecycleArtifact(t, "one", genOneDNA))
+	if !errors.Is(err, engine.ErrInvalidStrategy) {
+		t.Fatalf("prepare: %v, want an invalid strategy", err)
+	}
+	h.dp.loadErr = errors.New("cannot allocate memory")
+	err = h.c.Prepare(context.Background(), lifecycleArtifact(t, "one", genOneDNA))
+	if err == nil || errors.Is(err, engine.ErrInvalidStrategy) {
+		t.Fatalf("prepare: %v, want an operational error", err)
 	}
 }

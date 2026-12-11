@@ -45,6 +45,8 @@ type Datapath interface {
 	Load(id uint32, s *strategy.Strategy) error
 	// Remove unloads generation id and forgets its flows.
 	Remove(id uint32) error
+	// Unload unloads generation id and keeps its flows.
+	Unload(id uint32) error
 	// SetActive sets the generation new connections get; 0 for none.
 	SetActive(id uint32) error
 	// Delays reports whether generation id holds outbound packets back.
@@ -253,15 +255,19 @@ func New(cfg Config, log Logger) *Controller {
 // generation, and attaches the datapath. State that is invalid, or names a
 // strategy the datapath rejects, is quarantined: the adapter starts with no
 // generations, reachable but unhealthy until an activation succeeds. An
-// operational failure to load a valid generation (memory, permissions) is
-// returned with the state and pinned flows untouched, so a later start can
-// recover them.
+// operational failure to read the state or load a generation it names
+// (memory, permissions) changes nothing: the state file, the pinned flows
+// and the host settings it records stay as they are for a later start, and
+// Close leaves them too.
 func (c *Controller) Start(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.loadLocked(); err != nil {
-		var re *reconstructError
-		if errors.As(err, &re) && !errors.Is(err, bpfdp.ErrRejected) {
+		var oe *operationalError
+		if errors.As(err, &oe) {
+			// The host settings the state records belong to the
+			// generations this process could not load.
+			c.offloads, c.fq, c.closed = nil, false, true
 			return fmt.Errorf("load adapter state: %w", err)
 		}
 		quarantined, quarantineErr := c.quarantineStateLocked()
@@ -300,7 +306,8 @@ func (c *Controller) Start(ctx context.Context) error {
 
 // Close restores the NIC offloads and qdisc the controller changed and
 // refuses lifecycle changes from then on. The caller detaches the datapath
-// first.
+// first. After a Start that failed for an operational reason it does
+// nothing.
 func (c *Controller) Close(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -355,6 +362,9 @@ func (c *Controller) checkArtifact(artifact adapter.Artifact) (*strategy.Strateg
 // id and records it as prepared.
 func (c *Controller) loadGenerationLocked(id uint32, artifact adapter.Artifact, s *strategy.Strategy) error {
 	if err := c.dp.Load(id, s); err != nil {
+		if errors.Is(err, bpfdp.ErrRejected) {
+			return fmt.Errorf("%w: load generation %d: %w", engine.ErrInvalidStrategy, id, err)
+		}
 		return fmt.Errorf("load generation %d: %w", id, err)
 	}
 	c.loads++
@@ -368,10 +378,11 @@ func (c *Controller) loadGenerationLocked(id uint32, artifact adapter.Artifact, 
 	return nil
 }
 
-// unloadLocked forgets a generation that was never activated.
+// unloadLocked undoes loadGenerationLocked. Flows pinned by a previous
+// process for the generation stay, for a later start to resume.
 func (c *Controller) unloadLocked(id uint32) {
 	delete(c.generations, id)
-	if err := c.dp.Remove(id); err != nil {
+	if err := c.dp.Unload(id); err != nil {
 		c.log.Errorf("unload generation %d: %v", id, err)
 	}
 }
@@ -1065,13 +1076,13 @@ func (c *Controller) loadLocked() (retErr error) {
 		return nil
 	}
 	if err != nil {
-		return err
+		return &operationalError{err: err}
 	}
 	defer func() { _ = f.Close() }()
 	limit := int64(c.cfg.MaxGenerations)*(maxGenerationArtifact+4096) + 4096
 	b, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return fmt.Errorf("read adapter state: %w", err)
+		return &operationalError{err: fmt.Errorf("read adapter state: %w", err)}
 	}
 	if int64(len(b)) > limit {
 		return fmt.Errorf("adapter state exceeds %d-byte limit", limit)
@@ -1164,7 +1175,11 @@ func (c *Controller) loadLocked() (retErr error) {
 	}()
 	for _, e := range entries {
 		if err := c.loadGenerationLocked(e.saved.ID, e.artifact, e.strategy); err != nil {
-			return &reconstructError{id: e.saved.ID, err: err}
+			err = fmt.Errorf("reconstruct generation %d: %w", e.saved.ID, err)
+			if errors.Is(err, bpfdp.ErrRejected) {
+				return err
+			}
+			return &operationalError{err: err}
 		}
 		c.generations[e.saved.ID].Phase = e.saved.Phase
 	}
@@ -1175,17 +1190,14 @@ func (c *Controller) loadLocked() (retErr error) {
 	return nil
 }
 
-// reconstructError is a failure to load a generation durable state names.
-type reconstructError struct {
-	id  uint32
-	err error
-}
+// operationalError is a failure to read durable state, or to load a
+// generation it names, that says nothing about the state: the same state
+// can load on a later start.
+type operationalError struct{ err error }
 
-func (e *reconstructError) Error() string {
-	return fmt.Sprintf("reconstruct generation %d: %v", e.id, e.err)
-}
+func (e *operationalError) Error() string { return e.err.Error() }
 
-func (e *reconstructError) Unwrap() error { return e.err }
+func (e *operationalError) Unwrap() error { return e.err }
 
 const (
 	resourceHandshake = "handshake_scoped"
