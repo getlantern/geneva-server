@@ -800,7 +800,11 @@ func (c *Controller) liveLocked() []*generationState {
 // hasSteeringLocked reports whether a serving generation acts on any
 // packet.
 func (c *Controller) hasSteeringLocked() bool {
-	for _, g := range c.liveLocked() {
+	return actsOnPackets(c.liveLocked())
+}
+
+func actsOnPackets(gens []*generationState) bool {
+	for _, g := range gens {
 		if !g.Scope.Idle() {
 			return true
 		}
@@ -808,18 +812,34 @@ func (c *Controller) hasSteeringLocked() bool {
 	return false
 }
 
+// hostGenerationsLocked is every generation that can still receive
+// packets: the serving ones, and drained ones whose idle connections are
+// still in the flow table and would run their programs if they resumed.
+// When the flow table cannot be read, every loaded generation counts.
+func (c *Controller) hostGenerationsLocked() []*generationState {
+	counts, err := c.dp.FlowCounts(0)
+	out := make([]*generationState, 0, len(c.generations))
+	for id, g := range c.generations {
+		if g.Phase == PhaseActive || g.Phase == PhaseDraining || err != nil || counts[id] > 0 {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
 // reconcileHostLocked makes the NIC offloads and root qdisc match the
-// serving generations: offloads off while any acts on packets, fq while
-// any sleeps; both restored once none does.
+// generations that can receive packets: offloads off while any acts on
+// packets, fq while any sleeps; both restored once none does.
 func (c *Controller) reconcileHostLocked(ctx context.Context) error {
 	var errs []error
-	if c.hasSteeringLocked() {
+	gens := c.hostGenerationsLocked()
+	if actsOnPackets(gens) {
 		errs = append(errs, c.ensureOffloadsDown(ctx))
 	} else {
 		errs = append(errs, c.restoreOffloads(ctx))
 	}
 	delays := false
-	for _, g := range c.liveLocked() {
+	for _, g := range gens {
 		if c.dp.Delays(g.ID) {
 			delays = true
 		}
@@ -833,16 +853,22 @@ func (c *Controller) reconcileHostLocked(ctx context.Context) error {
 }
 
 // ensureFQLocked installs fq unless the root qdisc already honours
-// delivery times. Ownership is durable before the qdisc changes.
+// delivery times. Ownership is durable before the qdisc changes, so a
+// recorded ownership may name an install that never happened (a crash in
+// between) or that a reboot undid: the qdisc is checked either way.
 func (c *Controller) ensureFQLocked() error {
-	if c.fq {
-		return nil
-	}
 	ok, err := c.cfg.HonoursDelay(c.cfg.Iface)
 	if err != nil {
 		return fmt.Errorf("read qdisc of %s: %w", c.cfg.Iface, err)
 	}
 	if ok {
+		return nil
+	}
+	if c.fq {
+		if err := c.cfg.InstallFQ(c.cfg.Iface); err != nil {
+			return err
+		}
+		c.log.Infof("reinstalled fq root qdisc on %s for delayed packets", c.cfg.Iface)
 		return nil
 	}
 	c.fq = true
@@ -884,7 +910,7 @@ func (c *Controller) ensureOffloadsDown(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if len(d.Features) == 0 {
+	if len(d.Features) == 0 && d.GSOMaxSegs == 0 {
 		c.log.Infof("NIC offloads already disabled on %s; controller claims no ownership", c.cfg.Iface)
 		return nil
 	}

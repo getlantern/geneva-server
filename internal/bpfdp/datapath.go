@@ -319,13 +319,7 @@ func (d *Datapath) Close(unpin bool) error {
 		return nil
 	}
 	d.closed = true
-	var errs []error
-	for i, l := range d.links {
-		if l != nil {
-			errs = append(errs, l.Close())
-			d.links[i] = nil
-		}
-	}
+	errs := []error{d.detachLocked()}
 	for id, g := range d.gens {
 		g.close()
 		delete(d.gens, id)
@@ -337,6 +331,26 @@ func (d *Datapath) Close(unpin bool) error {
 		errs = append(errs, d.canary.Close())
 	}
 	d.closeMaps()
+	return errors.Join(errs...)
+}
+
+// Detach removes the dispatchers from the interface, so traffic passes
+// untouched, and keeps everything else, the bpffs lock included, until
+// Close.
+func (d *Datapath) Detach() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.detachLocked()
+}
+
+func (d *Datapath) detachLocked() error {
+	var errs []error
+	for i, l := range d.links {
+		if l != nil {
+			errs = append(errs, l.Close())
+			d.links[i] = nil
+		}
+	}
 	return errors.Join(errs...)
 }
 

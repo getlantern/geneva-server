@@ -63,16 +63,36 @@ func newTestController(t *testing.T, stateFile string) *steering.Controller {
 
 func engineArtifact(t *testing.T) adapter.Artifact {
 	t.Helper()
+	return engineArtifactForRuntime(t, adapter.RuntimeVersionGeneva)
+}
+
+func engineArtifactForRuntime(t *testing.T, runtime string) adapter.Artifact {
+	t.Helper()
 	payload := []byte(testDNA)
 	a, err := adapter.NewArtifact(adapter.ArtifactMetadata{
 		Technique: adapter.TechniqueGeneva, Revision: "r1", Digest: adapter.Digest(payload), Size: len(payload),
 		AdapterProtocol: adapter.Version1, RequiredRuntimeName: adapter.RuntimeNameGeneva,
-		RequiredRuntimeVersion: adapter.RuntimeVersionGeneva, SchemaVersion: adapter.SchemaVersionV1,
+		RequiredRuntimeVersion: runtime, SchemaVersion: adapter.SchemaVersionV1,
 	}, payload)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return a
+}
+
+// TestRuntimeVersionPinned pins the runtime version the adapter advertises.
+// The eBPF datapath interprets strategies differently from the NFQUEUE
+// engine of 0.0.4 (inbound sleep is rejected, inbound multi-output is
+// emitted), so artifacts built for 0.0.4 must not prepare here.
+func TestRuntimeVersionPinned(t *testing.T) {
+	if adapter.RuntimeVersionGeneva != "0.0.5" {
+		t.Fatalf("runtime version %q, want 0.0.5", adapter.RuntimeVersionGeneva)
+	}
+	c := newTestController(t, filepath.Join(t.TempDir(), "adapter.json"))
+	a := engineArtifactForRuntime(t, "0.0.4")
+	if err := c.Prepare(context.Background(), a); err == nil {
+		t.Fatal("artifact for runtime 0.0.4 prepared")
+	}
 }
 
 func TestDescriptorRuntimeVersionIsEngineVersionRegardlessOfBuild(t *testing.T) {

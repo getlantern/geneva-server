@@ -481,15 +481,28 @@ func TestDatapathFlowsSurviveReopen(t *testing.T) {
 func TestDatapathExclusive(t *testing.T) {
 	r := newRig(t)
 	d := r.open(Config{})
-	var err error
-	r.in(r.server, func() {
-		var d2 *Datapath
-		if d2, err = Open(Config{Iface: "v0", Port: 443, BPFFS: r.bpffs}); err == nil {
-			_ = d2.Close(false)
-		}
-	})
-	if !errors.Is(err, ErrInUse) {
+	second := func() error {
+		var err error
+		r.in(r.server, func() {
+			var d2 *Datapath
+			if d2, err = Open(Config{Iface: "v0", Port: 443, BPFFS: r.bpffs}); err == nil {
+				_ = d2.Close(false)
+			}
+		})
+		return err
+	}
+	if err := second(); !errors.Is(err, ErrInUse) {
 		t.Fatalf("second open: %v, want ErrInUse", err)
+	}
+	// Detaching keeps the lock: shutdown still restores host settings.
+	if err := d.Detach(); err != nil {
+		t.Fatal(err)
+	}
+	if d.Attached() {
+		t.Fatal("attached after Detach")
+	}
+	if err := second(); !errors.Is(err, ErrInUse) {
+		t.Fatalf("open after Detach: %v, want ErrInUse", err)
 	}
 	if err := d.Close(false); err != nil {
 		t.Fatal(err)

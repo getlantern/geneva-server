@@ -76,17 +76,24 @@ func runServer(o *runCmd) (runResult error) {
 		reportFatal(err)
 	}), slogLogger{l: log})
 	// Teardown detaches the datapath first, so traffic passes untouched, then
-	// restores the NIC offloads and qdisc. The flow table stays pinned: after
-	// a restart, open connections keep their generation.
+	// restores the NIC offloads and qdisc, and only then closes the datapath
+	// and releases its bpffs lock: a successor that takes the lock earlier
+	// would capture host settings this process is still restoring. The flow
+	// table stays pinned: after a restart, open connections keep their
+	// generation.
 	defer func() {
-		if err := dp.Close(false); err != nil {
-			log.Error("datapath close failed", "err", err)
+		if err := dp.Detach(); err != nil {
+			log.Error("datapath detach failed", "err", err)
 			runResult = errors.Join(runResult, err)
 		}
 		closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := ctrl.Close(closeCtx); err != nil {
 			log.Error("restore host settings failed", "err", err)
+			runResult = errors.Join(runResult, err)
+		}
+		if err := dp.Close(false); err != nil {
+			log.Error("datapath close failed", "err", err)
 			runResult = errors.Join(runResult, err)
 		}
 	}()

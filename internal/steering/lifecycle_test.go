@@ -50,6 +50,7 @@ type fakeDatapath struct {
 	loaded    map[uint32]*strategy.Strategy
 	active    uint32
 	flows     map[uint32]int
+	idle      map[uint32]int // flows past any drain idle timeout
 	counters  map[uint32]bpfdp.Counters
 	attached  bool
 	swept     int
@@ -59,7 +60,7 @@ type fakeDatapath struct {
 }
 
 func newFakeDatapath() *fakeDatapath {
-	return &fakeDatapath{loaded: map[uint32]*strategy.Strategy{}, flows: map[uint32]int{}, counters: map[uint32]bpfdp.Counters{}}
+	return &fakeDatapath{loaded: map[uint32]*strategy.Strategy{}, flows: map[uint32]int{}, idle: map[uint32]int{}, counters: map[uint32]bpfdp.Counters{}}
 }
 
 func (f *fakeDatapath) Load(id uint32, s *strategy.Strategy) error {
@@ -83,6 +84,7 @@ func (f *fakeDatapath) Remove(id uint32) error {
 	}
 	delete(f.loaded, id)
 	delete(f.flows, id)
+	delete(f.idle, id)
 	f.events = append(f.events, fmt.Sprintf("remove %d", id))
 	return nil
 }
@@ -104,10 +106,15 @@ func (f *fakeDatapath) Delays(id uint32) bool {
 	return s != nil && strings.Contains(s.String(), "sleep")
 }
 
-func (f *fakeDatapath) FlowCounts(time.Duration) (map[uint32]int, error) {
+func (f *fakeDatapath) FlowCounts(idleAfter time.Duration) (map[uint32]int, error) {
 	out := map[uint32]int{}
 	for id, n := range f.flows {
 		out[id] = n
+	}
+	if idleAfter == 0 {
+		for id, n := range f.idle {
+			out[id] += n
+		}
 	}
 	return out, nil
 }
@@ -139,7 +146,12 @@ func (f *fakeDatapath) Sweep() (int, error) {
 	return n, nil
 }
 
-func (f *fakeDatapath) Attach() error  { f.attached = true; return nil }
+func (f *fakeDatapath) Attach() error {
+	f.attached = true
+	f.events = append(f.events, "attach")
+	return nil
+}
+
 func (f *fakeDatapath) Attached() bool { return f.attached }
 func (f *fakeDatapath) Port() uint16   { return 443 }
 
@@ -148,6 +160,7 @@ type fakeHost struct {
 	offloadsOff bool
 	captured    int
 	preDisabled bool
+	gsoOnly     bool // only gso_max_segs needs lowering
 	fq          bool
 	honours     bool
 }
@@ -158,6 +171,9 @@ func (h *fakeHost) configure(cfg *Config) {
 		h.captured++
 		if h.preDisabled {
 			return &netdev.Original{Interface: "eth0"}, nil
+		}
+		if h.gsoOnly {
+			return &netdev.Original{Interface: "eth0", GSOMaxSegs: 64}, nil
 		}
 		return &netdev.Original{Interface: "eth0", Features: []string{"gro"}}, nil
 	}
@@ -488,7 +504,7 @@ func TestRestartReloadsGenerationsAndRestoresActive(t *testing.T) {
 		t.Fatalf("flows after restart: %v", h.dp.flows)
 	}
 	// Loading happens before assignment and attachment.
-	if want := []string{fmt.Sprintf("load %d", idOne), fmt.Sprintf("load %d", idTwo), fmt.Sprintf("active %d", idTwo)}; strings.Join(h.dp.events, ",") != strings.Join(want, ",") {
+	if want := []string{fmt.Sprintf("load %d", idOne), fmt.Sprintf("load %d", idTwo), fmt.Sprintf("active %d", idTwo), "attach"}; strings.Join(h.dp.events, ",") != strings.Join(want, ",") {
 		t.Fatalf("events %v, want %v", h.dp.events, want)
 	}
 	st := h.c.State()
@@ -692,6 +708,45 @@ func TestOffloadsFollowServingGenerations(t *testing.T) {
 	if pre.c.State().OffloadsDisabled {
 		t.Fatal("claimed ownership of offloads already disabled")
 	}
+
+	// Features already off but GSO segments above one: ownership is
+	// still claimed, for the segment limit.
+	gso := newHarness(t)
+	gso.host.gsoOnly = true
+	g := lifecycleArtifact(t, "one", genOneDNA)
+	gso.prepare(g)
+	gso.activate(g)
+	if !gso.host.offloadsOff || !gso.c.State().OffloadsDisabled {
+		t.Fatal("GSO segment limit not claimed")
+	}
+}
+
+func TestIdleFlowsKeepHostSettings(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.DrainIdleTimeout = time.Minute
+	h.start()
+	ctx := context.Background()
+	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
+	h.prepare(sleepy)
+	h.activate(sleepy)
+	if err := h.c.DeactivateForNewConnections(ctx, sleepy.Identity()); err != nil {
+		t.Fatal(err)
+	}
+	// An idle connection does not hold the drain open, but its packets
+	// still run the generation if it wakes up.
+	h.dp.idle[h.id(sleepy)] = 1
+	if _, err := h.c.Drain(ctx, sleepy.Identity()); err != nil {
+		t.Fatal(err)
+	}
+	if !h.host.offloadsOff || !h.host.fq {
+		t.Fatalf("host settings dropped under idle flows: offloads off %v fq %v", h.host.offloadsOff, h.host.fq)
+	}
+	if err := h.c.GarbageCollect(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if h.host.offloadsOff || h.host.fq {
+		t.Fatalf("host settings kept after GC: offloads off %v fq %v", h.host.offloadsOff, h.host.fq)
+	}
 }
 
 func TestSleepingGenerationOwnsFQ(t *testing.T) {
@@ -720,6 +775,18 @@ func TestSleepingGenerationOwnsFQ(t *testing.T) {
 	}
 	if h.host.fq || h.c.State().FQInstalled {
 		t.Fatal("fq kept after the sleeping generation went")
+	}
+
+	// Ownership recorded before an install that a crash or reboot lost:
+	// the next start installs fq again.
+	lost := newHarness(t)
+	ls := lifecycleArtifact(t, "sleepy", sleepDNA)
+	lost.prepare(ls)
+	lost.activate(ls)
+	lost.host.fq = false
+	lost.restart()
+	if !lost.host.fq || !lost.c.State().FQInstalled {
+		t.Fatal("fq not reinstalled under recorded ownership")
 	}
 
 	// An fq the operator installed is never claimed.
