@@ -39,7 +39,7 @@ description = "go vet over the module"
 run = "make vet"
 
 [tasks.bench]
-description = "engine microbenchmarks (per-packet cost, no kernel in the loop)"
+description = "compiled-program microbenchmarks (per-packet cost via BPF test runs; needs root and BPF)"
 run = "make bench"
 
 [tasks."bench:e2e"]
@@ -47,7 +47,7 @@ description = "data-plane benchmark over docker: throughput + sidecar CPU per Gi
 run = "make bench-e2e"
 
 [tasks.e2e]
-description = "full docker-networking e2e (needs docker + a netfilter-capable kernel)"
+description = "full docker-networking e2e (needs docker and a 6.6+ kernel with BPF)"
 run = "make e2e"
 
 [tasks.docker]

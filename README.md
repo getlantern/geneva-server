@@ -3,7 +3,8 @@
 A sidecar that applies [Geneva](https://censorship.ai) strategies to a proxy's
 connections at the outer IPv4/TCP packet layer, in the kernel. Each strategy is
 compiled to eBPF bytecode and runs at tcx on the proxy's interface. It acts
-only on the proxy's TCP port and never touches the encrypted payload.
+only on the proxy's TCP port. Only a strategy that matches or tampers `load`
+reads or rewrites payload bytes.
 
 It embeds [`getlantern/geneva`](https://github.com/getlantern/geneva) for the
 strategy parser and validator, and stays decoupled from the genetic algorithm.
@@ -31,7 +32,7 @@ Scope is **IPv4/TCP only** (no UDP, no IPv6), matching the library. It needs
         │
    tail call ──► generation program (compiled per strategy and direction)
                    triggers → matched trees → outputs
-                   first output in place, the rest as clones; or drop
+                   earlier outputs as clones, the last in place; or drop
 ```
 
 - **Compiled strategies.** `internal/bpfc` lowers a strategy's forest for one
@@ -40,18 +41,24 @@ Scope is **IPv4/TCP only** (no UDP, no IPv6), matching the library. It needs
   fragmentation, `drop`, `send` and outbound `sleep` reproduce the library's
   `strategy.Apply` byte for byte; `make test-bpf` checks that differentially
   against the library for every strategy in `geneva.Strategies`. Strategies
-  the datapath cannot run (inbound `sleep`, more than 16 outputs per packet)
+  the datapath cannot run (inbound `sleep`, more than 16 packet buffers or 64
+  outputs per packet, sleeps adding up to more than fq's 10-second horizon)
   are rejected at validate and prepare time.
 - **Connection generations.** A strategy is loaded as an immutable generation
   with its own programs, gas counters and statistics. The inbound dispatcher
   assigns the active generation to a connection when it sees the client's SYN,
   in the same program run that reads which generation is active, so a
   connection never switches strategy halfway through. A SYN retransmission with
-  the same ISN keeps its generation. Connections that predate activation have
-  no entry and are never processed, even when a new strategy widens its scope.
-- **Several outputs.** The first output replaces the packet in place; every
-  other output is a `bpf_clone_redirect` back through the same hook, tagged so
-  the dispatcher lets it pass. Inbound clones are redirected with
+  the same ISN keeps its generation, and so does a SYN with another ISN while
+  the connection is open and has been heard from in the last two minutes: a
+  live connection cannot be moved by a spoofed SYN. A connection opened while
+  no generation is active is recorded as pass-through. Connections that
+  predate the flow table have no entry and are never processed, even when a
+  new strategy widens its scope. A packet after an RST clears the RST mark, so
+  a spoofed RST does not end a connection's drain.
+- **Several outputs.** Outputs leave in the library's order: every output but
+  the last is a `bpf_clone_redirect` back through the same hook, tagged so the
+  dispatcher lets it pass, and the last replaces the packet in place. Inbound clones are redirected with
   `BPF_F_INGRESS`.
 - **Sleep** sets the packet's delivery time (EDT). Only the `fq` qdisc honours
   it, so while a generation that sleeps is serving, the controller installs
@@ -60,7 +67,11 @@ Scope is **IPv4/TCP only** (no UDP, no IPv6), matching the library. It needs
 - **Checksums** follow the library: it recomputes them after every edit and
   leaves a checksum a strategy tampers alone. Egress packets with a pending
   checksum offload are finished in the program so the kernel's own fold puts
-  exactly the library's value on the wire.
+  exactly the library's value on the wire. The kernel writes that checksum
+  into every output at the original packet's checksum offset and cannot be
+  told otherwise from BPF, so an output that ends before that offset (an
+  outbound IP fragment carrying less than the first 18 bytes of the TCP
+  header) cannot be sent: the packet passes untouched and counts as an error.
 - **Fail-open.** A packet the program cannot handle (an oversized skb, a
   verifier-bounded loop running out) passes untouched and is counted as an
   error. When the process exits for any reason, its tcx links close with it
@@ -132,12 +143,14 @@ and the time it last saw a packet (`--flow-table-size` entries, 262144 by
 default). A connection evicted from a full table passes unprocessed from then
 on; it is never given another generation's strategy.
 
-A connection counts towards its generation's drain until it is reset, both
-sides have sent FIN, it has been half-closed and silent for two minutes, or it
+A connection counts towards its generation's drain until it is reset (and
+sends nothing more), both sides have sent FIN, it has been half-closed and silent for two minutes, or it
 has been silent for `--drain-idle-timeout`. A periodic sweep removes ended
 flows and flows of unloaded generations. Garbage collection unloads a
 generation's programs only once none of its connections is live, and removes
-its remaining entries, so a reused ID never inherits flows.
+its remaining entries, so a reused ID never inherits flows. A drained
+generation's idle connections still run its programs if they wake up, so NIC
+offloads and fq stay as that generation needs them until it is collected.
 
 Activation loads nothing: preparing a generation compiles and verifies its
 programs and installs them in the dispatchers' program arrays, and activation
@@ -213,9 +226,10 @@ ratio per market is a usable estimate of the box's IP having been burned — and
 supply is the binding cost of GA exploration, so that estimate is what an
 adaptive exploration posture budgets against. Injected resets show up as `rst`.
 
-Every inbound packet increments exactly one bucket — fragments and unreadable
-headers included — so the counts sum to everything observed and a ratio between
-two of them means what it appears to mean. `fragment` is worth watching in its
+Every inbound packet on the port increments exactly one bucket — fragments and
+truncated headers included — so the counts sum to everything observed and a
+ratio between two of them means what it appears to mean. A packet whose ports
+cannot be read is not known to be on the port and is not counted. `fragment` is worth watching in its
 own right: inbound fragmentation is a censor evasion and a middlebox behaviour,
 not something a normal proxy flow produces. A non-initial fragment carries no
 port, so `fragment` counts every inbound TCP fragment on the interface. A

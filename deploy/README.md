@@ -260,8 +260,9 @@ networking.
 The censor-reachability signal, the inbound SYN-to-data ratio that estimates
 whether a box's IP has been burned, is classified by the inbound dispatcher
 into per-CPU counters: RST, SYN, FIN, data, ack_only, in that precedence, so
-every packet lands in exactly one, plus `undecodable` for TCP headers too short
-or truncated to read. "Data" uses the exact payload length. It counts whenever
+every packet on the port lands in exactly one, plus `undecodable` for TCP
+headers too short or truncated to read past the ports. A packet whose ports
+cannot be read is not counted. "Data" uses the exact payload length. It counts whenever
 the sidecar runs, with or without a strategy, and costs no copy to userspace.
 A non-initial fragment carries no port, so `fragment` counts every inbound TCP
 fragment on the interface.

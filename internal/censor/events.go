@@ -16,7 +16,8 @@
 //
 // The classification itself runs in the eBPF ingress dispatcher (see
 // internal/bpfc), which counts every inbound packet on the port into one of
-// these events whether or not a strategy acts on it.
+// these events whether or not a strategy acts on it. A packet whose ports it
+// cannot read is not known to be on the port and is not counted.
 package censor
 
 // Event classifies an observed TCP packet.

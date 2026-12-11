@@ -1,6 +1,6 @@
 // Command geneva-server applies Geneva strategies to a proxy's TCP traffic at
-// the outer IPv4/TCP packet layer, without ever touching the encrypted
-// payload. Each strategy is compiled to eBPF and runs at tcx on the proxy's
+// the outer IPv4/TCP packet layer; only a strategy that matches or tampers
+// load reads or rewrites payload bytes. Each strategy is compiled to eBPF and runs at tcx on the proxy's
 // interface.
 //
 // It runs in one of two modes:

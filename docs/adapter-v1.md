@@ -119,7 +119,11 @@ whose programs are not loaded, and a connection never changes generation.
 Connections that predate a generation's activation have no flow entry and
 pass unprocessed, so a newly activated strategy cannot widen onto them. A
 client SYN retransmission with the same ISN keeps the generation it was first
-given, also across an activation in between.
+given, also across an activation in between; a connection opened while no
+generation is active is recorded as pass-through and stays unprocessed. A SYN
+with another ISN starts a new connection on the tuple only once the old one
+has ended (RST, or FIN both ways) or been silent for two minutes, so a live
+connection never changes generation.
 
 State durably stores the complete immutable artifact metadata, including the
 adapter protocol, schema, and exact required runtime name/version. Restart
