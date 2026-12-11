@@ -33,6 +33,11 @@ func (g *generation) close() {
 // Load compiles a strategy and loads it as generation id, ready to be
 // tail-called by the dispatchers. Loading is where the verifier accepts or
 // rejects it. It does not change which generation new connections get.
+// ErrRejected marks a strategy the datapath will never load: the compiler or
+// the verifier refuses it. Any other Load error is operational (memory,
+// permissions) and may not recur.
+var ErrRejected = errors.New("strategy rejected by the datapath")
+
 func (d *Datapath) Load(id uint32, s *strategy.Strategy) (retErr error) {
 	if id == 0 || id > bpfc.MaxGeneration {
 		return fmt.Errorf("generation %d out of range 1..%d", id, bpfc.MaxGeneration)
@@ -58,7 +63,7 @@ func (d *Datapath) Load(id uint32, s *strategy.Strategy) (retErr error) {
 		}
 		dir, err := bpfc.Compile(f, t)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", ErrRejected, err)
 		}
 		if dir.Delay && !t.Ingress {
 			g.delay = true
@@ -82,6 +87,10 @@ func (d *Datapath) Load(id uint32, s *strategy.Strategy) (retErr error) {
 			string(bpfc.StatsMap): g.stats[i],
 		})
 		if err != nil {
+			var ve *ebpf.VerifierError
+			if errors.As(err, &ve) {
+				err = fmt.Errorf("%w: %w", ErrRejected, err)
+			}
 			return fmt.Errorf("generation %d %s: %w", id, dirName(t.Ingress), err)
 		}
 	}

@@ -182,9 +182,14 @@ type Controller struct {
 	failure  string
 	offloads *netdev.Original
 	fq       bool
-	swaps    uint64
-	epoch    string
-	loads    uint64
+	// hostSteering is whether, at the last host reconciliation, a
+	// generation that acts on packets could still receive them.
+	hostSteering bool
+	// closed fences lifecycle mutations once shutdown restored the host.
+	closed bool
+	swaps  uint64
+	epoch  string
+	loads  uint64
 	// persistFatal latches once durable state could not be written: no
 	// further transition is authorized until the process restarts.
 	persistFatal atomic.Bool
@@ -245,13 +250,20 @@ func New(cfg Config, log Logger) *Controller {
 }
 
 // Start reloads every generation from durable state, restores the active
-// generation, and attaches the datapath. State that cannot be loaded is
-// quarantined: the adapter starts with no generations, reachable but
-// unhealthy until an activation succeeds.
+// generation, and attaches the datapath. State that is invalid, or names a
+// strategy the datapath rejects, is quarantined: the adapter starts with no
+// generations, reachable but unhealthy until an activation succeeds. An
+// operational failure to load a valid generation (memory, permissions) is
+// returned with the state and pinned flows untouched, so a later start can
+// recover them.
 func (c *Controller) Start(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.loadLocked(); err != nil {
+		var re *reconstructError
+		if errors.As(err, &re) && !errors.Is(err, bpfdp.ErrRejected) {
+			return fmt.Errorf("load adapter state: %w", err)
+		}
 		quarantined, quarantineErr := c.quarantineStateLocked()
 		if quarantineErr != nil {
 			return errors.Join(fmt.Errorf("load adapter state: %w", err), fmt.Errorf("quarantine adapter state: %w", quarantineErr))
@@ -286,11 +298,15 @@ func (c *Controller) Start(ctx context.Context) error {
 	return nil
 }
 
-// Close restores the NIC offloads and qdisc the controller changed. The
-// caller detaches the datapath first.
+// Close restores the NIC offloads and qdisc the controller changed and
+// refuses lifecycle changes from then on. The caller detaches the datapath
+// first.
 func (c *Controller) Close(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// A request still queued on the lock must not change the host after
+	// it is restored.
+	c.closed = true
 	return errors.Join(c.restoreFQLocked(), c.restoreOffloads(ctx))
 }
 
@@ -485,6 +501,9 @@ func (c *Controller) mutableLocked(ctx context.Context) error {
 	if c.persistFatal.Load() {
 		return errors.New("adapter durability failure requires process restart")
 	}
+	if c.closed {
+		return errors.New("adapter is shutting down")
+	}
 	return ctx.Err()
 }
 
@@ -647,7 +666,9 @@ func (c *Controller) GarbageCollect(ctx context.Context, keep []adapter.Artifact
 		ids = append(ids, id)
 	}
 	if len(ids) == 0 {
-		return nil
+		// An earlier collection may have removed the last generation and
+		// then failed to restore the host.
+		return c.reconcileHostLocked(ctx)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	counts, err := c.dp.FlowCounts(c.cfg.DrainIdleTimeout)
@@ -688,7 +709,7 @@ func (c *Controller) stateLocked() State {
 		OffloadsDisabled: c.offloads != nil, FQInstalled: c.fq,
 		Unsafe: c.unsafe || c.persistFatal.Load(), IntegrityFailure: c.failure,
 		Generations: make([]GenerationStatus, 0, len(c.generations)),
-		Steering:    c.dp.Attached() && c.hasSteeringLocked(),
+		Steering:    c.dp.Attached() && (c.hasSteeringLocked() || c.hostSteering),
 	}
 	for _, g := range c.generations {
 		out.Generations = append(out.Generations, GenerationStatus{
@@ -715,7 +736,8 @@ func (c *Controller) Status(ctx context.Context) (adapter.Status, error) {
 	}
 	out := adapter.Status{
 		Prepared: make([]adapter.ArtifactIdentity, 0, len(c.generations)),
-		Steering: &adapter.SteeringStatus{Port: c.dp.Port(), Active: c.dp.Attached() && c.hasSteeringLocked()},
+		Steering: &adapter.SteeringStatus{Port: c.dp.Port(),
+			Active: c.dp.Attached() && actsOnPackets(c.hostGenerationsLocked())},
 	}
 	for id, gen := range c.generations {
 		out.Prepared = append(out.Prepared, gen.Identity)
@@ -833,7 +855,8 @@ func (c *Controller) hostGenerationsLocked() []*generationState {
 func (c *Controller) reconcileHostLocked(ctx context.Context) error {
 	var errs []error
 	gens := c.hostGenerationsLocked()
-	if actsOnPackets(gens) {
+	c.hostSteering = actsOnPackets(gens)
+	if c.hostSteering {
 		errs = append(errs, c.ensureOffloadsDown(ctx))
 	} else {
 		errs = append(errs, c.restoreOffloads(ctx))
@@ -1141,7 +1164,7 @@ func (c *Controller) loadLocked() (retErr error) {
 	}()
 	for _, e := range entries {
 		if err := c.loadGenerationLocked(e.saved.ID, e.artifact, e.strategy); err != nil {
-			return fmt.Errorf("reconstruct generation %d: %w", e.saved.ID, err)
+			return &reconstructError{id: e.saved.ID, err: err}
 		}
 		c.generations[e.saved.ID].Phase = e.saved.Phase
 	}
@@ -1151,6 +1174,18 @@ func (c *Controller) loadLocked() (retErr error) {
 	c.activeNew, c.previous, c.unsafe, c.failure = s.ActiveNew, s.Previous, s.Unsafe, s.Failure
 	return nil
 }
+
+// reconstructError is a failure to load a generation durable state names.
+type reconstructError struct {
+	id  uint32
+	err error
+}
+
+func (e *reconstructError) Error() string {
+	return fmt.Sprintf("reconstruct generation %d: %v", e.id, e.err)
+}
+
+func (e *reconstructError) Unwrap() error { return e.err }
 
 const (
 	resourceHandshake = "handshake_scoped"

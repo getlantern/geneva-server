@@ -161,6 +161,7 @@ type fakeHost struct {
 	captured    int
 	preDisabled bool
 	gsoOnly     bool // only gso_max_segs needs lowering
+	restoreErr  error
 	fq          bool
 	honours     bool
 }
@@ -178,7 +179,13 @@ func (h *fakeHost) configure(cfg *Config) {
 		return &netdev.Original{Interface: "eth0", Features: []string{"gro"}}, nil
 	}
 	cfg.DisableOffloads = func(context.Context, string, *netdev.Original) error { h.offloadsOff = true; return nil }
-	cfg.RestoreOffloads = func(context.Context, string, *netdev.Original) error { h.offloadsOff = false; return nil }
+	cfg.RestoreOffloads = func(context.Context, string, *netdev.Original) error {
+		if h.restoreErr != nil {
+			return h.restoreErr
+		}
+		h.offloadsOff = false
+		return nil
+	}
 	cfg.HonoursDelay = func(string) (bool, error) { return h.honours || h.fq, nil }
 	cfg.InstallFQ = func(string) error { h.fq = true; return nil }
 	cfg.RestoreFQ = func(string) error { h.fq = false; return nil }
@@ -516,6 +523,55 @@ func TestRestartReloadsGenerationsAndRestoresActive(t *testing.T) {
 	}
 }
 
+// TestRestartOperationalLoadFailureKeepsState pins that a load failure
+// that is not a rejection fails the start and leaves durable state and
+// pinned flows alone, while a rejection quarantines the state.
+func TestRestartOperationalLoadFailureKeepsState(t *testing.T) {
+	h := newHarness(t)
+	one := lifecycleArtifact(t, "one", genOneDNA)
+	h.prepare(one)
+	h.activate(one)
+	id := h.id(one)
+	h.dp.flows[id] = 2
+	before, err := os.ReadFile(h.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	flows := h.dp.flows
+	h.dp = newFakeDatapath()
+	h.dp.flows = flows
+	h.dp.loadErr = errors.New("cannot allocate memory")
+	h.cfg.Datapath = h.dp
+	h.c = New(h.cfg, nil)
+	if err := h.c.Start(context.Background()); err == nil {
+		t.Fatal("start succeeded with a generation that failed to load")
+	}
+	after, err := os.ReadFile(h.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) || h.dp.flows[id] != 2 {
+		t.Fatalf("state or flows changed: flows %v", h.dp.flows)
+	}
+
+	h.dp.loadErr = nil
+	h.start()
+	if h.dp.active != id || h.c.State().Unsafe {
+		t.Fatalf("recovery: active %d state %+v", h.dp.active, h.c.State())
+	}
+
+	flows = h.dp.flows
+	h.dp = newFakeDatapath()
+	h.dp.flows = flows
+	h.dp.loadErr = fmt.Errorf("%w: verifier", bpfdp.ErrRejected)
+	h.cfg.Datapath = h.dp
+	h.start()
+	if !h.c.State().Unsafe || h.dp.active != 0 {
+		t.Fatalf("rejected generation not quarantined: %+v", h.c.State())
+	}
+}
+
 func TestRestartRequiresExactRuntimeVersion(t *testing.T) {
 	h := newHarness(t)
 	h.prepare(lifecycleArtifact(t, "one", genOneDNA))
@@ -727,6 +783,7 @@ func TestIdleFlowsKeepHostSettings(t *testing.T) {
 	h.start()
 	ctx := context.Background()
 	sleepy := lifecycleArtifact(t, "sleepy", sleepDNA)
+	other := lifecycleArtifact(t, "other", genTwoDNA)
 	h.prepare(sleepy)
 	h.activate(sleepy)
 	if err := h.c.DeactivateForNewConnections(ctx, sleepy.Identity()); err != nil {
@@ -738,14 +795,67 @@ func TestIdleFlowsKeepHostSettings(t *testing.T) {
 	if _, err := h.c.Drain(ctx, sleepy.Identity()); err != nil {
 		t.Fatal(err)
 	}
+	// Collecting another generation reconciles the host while the drained
+	// sleeper is kept.
+	h.prepare(other)
+	if err := h.c.GarbageCollect(ctx, []adapter.ArtifactIdentity{sleepy.Identity()}); err != nil {
+		t.Fatal(err)
+	}
 	if !h.host.offloadsOff || !h.host.fq {
 		t.Fatalf("host settings dropped under idle flows: offloads off %v fq %v", h.host.offloadsOff, h.host.fq)
+	}
+	st, err := h.c.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Steering.Active || !h.c.State().Steering {
+		t.Fatal("steering reported off while an idle connection can still run the strategy")
 	}
 	if err := h.c.GarbageCollect(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 	if h.host.offloadsOff || h.host.fq {
 		t.Fatalf("host settings kept after GC: offloads off %v fq %v", h.host.offloadsOff, h.host.fq)
+	}
+}
+
+func TestGarbageCollectRetryRestoresHost(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	one := lifecycleArtifact(t, "one", genOneDNA)
+	h.prepare(one)
+	h.activate(one)
+	if err := h.c.DeactivateForNewConnections(ctx, one.Identity()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.c.Drain(ctx, one.Identity()); err != nil {
+		t.Fatal(err)
+	}
+	h.host.restoreErr = errors.New("ethtool failed")
+	if err := h.c.GarbageCollect(ctx, nil); err == nil {
+		t.Fatal("GC hid the failed restore")
+	}
+	h.host.restoreErr = nil
+	if err := h.c.GarbageCollect(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if h.host.offloadsOff || h.c.State().OffloadsDisabled {
+		t.Fatal("retried GC left the offloads disabled")
+	}
+}
+
+func TestCloseFencesMutations(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	if err := h.c.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	one := lifecycleArtifact(t, "one", genOneDNA)
+	if err := h.c.Prepare(ctx, one); err == nil {
+		t.Fatal("prepared after Close")
+	}
+	if h.host.offloadsOff || h.host.fq || len(h.dp.loaded) != 0 {
+		t.Fatal("host or datapath changed after Close")
 	}
 }
 
