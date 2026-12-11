@@ -69,8 +69,9 @@ All mutations are `POST`; `descriptor` and `status` are `GET`.
   compiles the strategy for both directions, loads the programs (the kernel
   verifier runs here), installs them in the dispatchers' program arrays, and
   durably allocates a private generation. A strategy the datapath cannot run
-  (inbound `sleep`, too many outputs for one packet) is rejected as an invalid
-  artifact. Prepare never assigns a connection.
+  (inbound `sleep`, too many outputs for one packet) or the verifier refuses is
+  rejected as an invalid artifact (HTTP 400). Prepare never assigns a
+  connection.
 - `/v1/adapter/verify` accepts the same artifact and confirms its exact prepared
   identity, content, runtime, schema, and digest.
 - `/v1/adapter/activate-for-new-connections` accepts a prepared artifact and
@@ -131,8 +132,11 @@ recompiles each artifact, validates it against the installed descriptor, and
 restores the active generation before attaching. The flow table is pinned
 under `--bpffs-dir`, so connections keep their generation across the restart;
 while no process is running nothing is attached and traffic passes untouched.
-Incompatible or corrupt state is durably renamed to a quarantine file; the
-adapter remains reachable but inactive, unsafe, and unhealthy. The generic
+Incompatible or corrupt state, or a strategy the verifier now rejects, is
+durably renamed to a quarantine file; the adapter remains reachable but
+inactive, unsafe, and unhealthy. A restart that fails for an operational reason
+(memory, permissions) exits nonzero without changing the state file, the flow
+table or the host settings, so the next start resumes them. The generic
 sequence `Prepare` → `Verify` → `ActivateForNewConnections` (or `Rollback`)
 recovers it; Prepare and Verify do not clear unsafe health, only a successful
 activation does.

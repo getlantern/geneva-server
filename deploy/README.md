@@ -12,6 +12,14 @@ a provisioned VPS), running alongside the proxy whose traffic it shapes.
 - **bpffs** mounted at `/sys/fs/bpf` (systemd mounts it by default). The flow
   table is pinned under `--bpffs-dir` (default `/sys/fs/bpf/geneva-server`).
 - **ethtool**, used to turn off the NIC offloads on `--iface` (see below).
+- **No DNAT of the proxy port on this host.** The inbound dispatcher assigns a
+  connection only when `bpf_fib_lookup` says the SYN's destination is local,
+  so a host that forwards the same port for others leaves their connections
+  alone. It runs at tcx, before netfilter, and sees the address the client
+  dialled: with a DNAT rule for the port (Docker's `-p`, kube-proxy), a
+  connection the host forwards elsewhere passes the check and is processed as
+  this host's own. Run the proxy on the host's address, in the network
+  namespace the sidecar attaches to.
 
 ## Capabilities
 
@@ -48,7 +56,9 @@ RX checksum verification is left on, including on virtio NICs that report
 `rx-checksumming: on [fixed]`: it does not change packet bytes.
 
 Both changes are persisted in the adapter state before they are made and undone
-when nothing serves or the sidecar stops. A sidecar with no strategy leaves the
+once no generation that needs them has a connection left in the flow table, or
+when the sidecar stops. A sidecar that fails to start for an operational reason
+leaves them, as the state records them, for the next start. A sidecar with no strategy leaves the
 NIC alone.
 
 A generation that uses `sleep` sets each delayed packet's delivery time, which
@@ -190,8 +200,8 @@ The systemd unit creates `/var/lib/geneva-server` for the default
 and required runtime metadata of every live generation, plus the offload,
 `gso_max_segs` and qdisc changes the sidecar owns. Restart recompiles every
 generation from it and validates each artifact against the installed
-descriptor before restoring the active one. Incompatible or corrupt state is
-durably renamed to a quarantine file: the sidecar starts with no generations,
+descriptor before restoring the active one. Incompatible or corrupt state, or
+a strategy the verifier now rejects, is durably renamed to a quarantine file: the sidecar starts with no generations,
 reports `unsafe`, `/healthz` returns 503, and the lifecycle stays reachable.
 The next successful `Prepare` → `Verify` → `ActivateForNewConnections`
 clears it.
@@ -264,8 +274,9 @@ every packet on the port lands in exactly one, plus `undecodable` for TCP
 headers too short or truncated to read past the ports. A packet whose ports
 cannot be read is not counted. "Data" uses the exact payload length. It counts whenever
 the sidecar runs, with or without a strategy, and costs no copy to userspace.
-A non-initial fragment carries no port, so `fragment` counts every inbound TCP
-fragment on the interface.
+A non-initial fragment carries no port, so `fragment` counts every inbound
+non-initial IPv4 fragment of a TCP datagram on the interface, whatever its port;
+a first fragment carries the ports and is classified like any other packet.
 
 In eval mode the dispatcher also samples the first 120 bytes of every packet of
 a tracked connection into a ring buffer for the canary pool.

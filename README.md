@@ -32,7 +32,10 @@ Scope is **IPv4/TCP only** (no UDP, no IPv6), matching the library. It needs
         │
    tail call ──► generation program (compiled per strategy and direction)
                    triggers → matched trees → outputs
-                   earlier outputs as clones, the last in place; or drop
+                   egress: earlier outputs as clones, the last in place
+                   ingress: one output in place, or every output as a clone
+                            and the packet dropped
+                   no output: drop
 ```
 
 - **Compiled strategies.** `internal/bpfc` lowers a strategy's forest for one
@@ -59,8 +62,9 @@ Scope is **IPv4/TCP only** (no UDP, no IPv6), matching the library. It needs
   live connection cannot be moved by a spoofed SYN. Only a SYN the kernel
   delivers to this host (checked with `bpf_fib_lookup`) is assigned, so on a
   host that also forwards traffic for the port, forwarded connections are
-  never processed. A connection opened while
-  no generation is active is recorded as pass-through. Connections that
+  never processed. The lookup sees the destination before netfilter, so the
+  proxy port must not be DNATed on this host (see `deploy/README.md`). A
+  connection opened while no generation is active is recorded as pass-through. Connections that
   predate the flow table have no entry and are never processed, even when a
   new strategy widens its scope. A packet after an RST clears the RST mark, so
   a spoofed RST does not end a connection's drain.
@@ -160,8 +164,10 @@ has been silent for `--drain-idle-timeout`. A periodic sweep removes ended
 flows and flows of unloaded generations. Garbage collection unloads a
 generation's programs only once none of its connections is live, and removes
 its remaining entries, so a reused ID never inherits flows. A drained
-generation's idle connections still run its programs if they wake up, so NIC
-offloads and fq stay as that generation needs them until it is collected.
+generation's idle connections still run its programs if they wake up, and so
+does a reset one until the sweep removes its entry, so NIC offloads and fq stay
+as that generation needs them while it has any entry; the drain or sweep that
+leaves none restores them.
 
 Activation loads nothing: preparing a generation compiles and verifies its
 programs and installs them in the dispatchers' program arrays, and activation
@@ -180,9 +186,12 @@ The descriptor's `runtime_version` is the engine compatibility version
 
 State retains the artifact's exact protocol, schema, and required runtime
 metadata and revalidates it against the installed descriptor before restart
-activation. Corrupt or incompatible state is durably quarantined; the sidecar
-stays inactive and reports unhealthy while the loopback lifecycle remains
-available, and the next successful activation clears it. Production
+activation. Corrupt or incompatible state, or a strategy the verifier now
+rejects, is durably quarantined; the sidecar stays inactive and reports
+unhealthy while the loopback lifecycle remains available, and the next
+successful activation clears it. A restart that fails for an operational reason
+(memory, permissions) exits with an error and changes nothing: the state file,
+the flow table and the host settings it records stay for the next start. Production
 authoritative mode requires a nonempty `--adapter-state-file`.
 
 The lifecycle status exposes only the canonical artifact digest: bare lowercase
@@ -245,8 +254,9 @@ classifier does not check the destination address: on a host that forwards
 traffic for the same port, that traffic is counted too. `fragment` is worth watching in its
 own right: inbound fragmentation is a censor evasion and a middlebox behaviour,
 not something a normal proxy flow produces. A non-initial fragment carries no
-port, so `fragment` counts every inbound TCP fragment on the interface. A
-nonzero `undecodable` means a TCP header too short or truncated to read.
+port, so `fragment` counts every inbound non-initial IPv4 fragment of a TCP
+datagram on the interface, whatever its port; a first fragment carries the
+ports and is classified like any other packet. A nonzero `undecodable` means a TCP header too short or truncated to read.
 
 The classifier is deliberately stateless — no per-flow table. Tracking handshake
 completion by 4-tuple would be a strictly better signal but means unbounded
