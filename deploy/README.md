@@ -56,8 +56,10 @@ RX checksum verification is left on, including on virtio NICs that report
 `rx-checksumming: on [fixed]`: it does not change packet bytes.
 
 Both changes are persisted in the adapter state before they are made and undone
-once no generation that needs them has a connection left in the flow table, or
-at once when the sidecar stops. While it runs, `fq` is removed only by a
+once no active or draining generation needs them and no drained one has a
+connection left in the flow table, or at once when the sidecar stops. A
+generation stays draining until a drain call finds it empty; the sweep does not
+advance it. While it runs, `fq` is removed only by a
 reconciliation (the 30-second sweep, a drain, or GC) at least 10 seconds after
 one first found no generation needing it, for the packets it still holds. Only
 the fq the sidecar installed (handle `6e76:`) is ever removed. A sidecar that
