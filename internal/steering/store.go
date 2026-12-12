@@ -35,7 +35,9 @@ type stateStore struct {
 }
 
 func (s stateStore) maxBytes() int64 {
-	return int64(s.maxGens)*(maxGenerationArtifact+4096) + 4096
+	// Account for worst-case JSON string escaping (\u00XX = 6x) of a 256 KiB
+	// payload plus per-generation metadata and top-level envelope overhead.
+	return int64(s.maxGens)*(6*maxGenerationArtifact+4096) + 4096
 }
 
 func (s stateStore) load() (*persistedState, error) {
