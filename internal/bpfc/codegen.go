@@ -208,7 +208,43 @@ func (g *FuncGen) compile() (asm.Instructions, error) {
 		Type:    &btf.FuncProto{Return: btfS64, Params: params},
 	}
 	g.insns[0] = btf.WithFuncMetadata(g.insns[0].WithSymbol(f.Name), meta)
-	return reachable(g.insns), nil
+	out := reachable(g.insns)
+	if err := checkJumpDisplacements(out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// checkJumpDisplacements verifies every label jump fits in a signed 16-bit
+// BPF instruction offset (cilium/ebpf narrows offsets silently on marshal).
+func checkJumpDisplacements(insns asm.Instructions) error {
+	rawPos := make([]int, len(insns)+1)
+	symPos := make(map[string]int)
+	for i, ins := range insns {
+		if s := ins.Symbol(); s != "" {
+			symPos[s] = rawPos[i]
+		}
+		rawPos[i+1] = rawPos[i] + int(ins.Size()/asm.InstructionSize)
+	}
+	for i, ins := range insns {
+		op := ins.OpCode
+		if !op.Class().IsJump() || ins.IsFunctionCall() || ins.IsBuiltinCall() || ins.IsKfuncCall() || op.JumpOp() == asm.Exit {
+			continue
+		}
+		ref := ins.Reference()
+		if ref == "" {
+			continue
+		}
+		target, ok := symPos[ref]
+		if !ok {
+			return fmt.Errorf("jump to undefined label %q", ref)
+		}
+		disp := target - rawPos[i+1]
+		if disp < math.MinInt16 || disp > math.MaxInt16 {
+			return fmt.Errorf("%w: branch to %s exceeds 16-bit jump displacement (%d instructions)", ErrUnsupported, ref, disp)
+		}
+	}
+	return nil
 }
 
 // reachable drops the instructions control flow cannot reach, which the

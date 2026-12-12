@@ -168,11 +168,17 @@ type Controller struct {
 	failure string
 	// closed fences lifecycle mutations once shutdown restored the host.
 	closed bool
-	// started is set once Start completed.
-	started bool
-	swaps   uint64
-	epoch   string
-	loads   uint64
+	// hostTouched is set once Start reaches host reconciliation so Close
+	// rolls back any fq qdisc Start installed, while an early operational
+	// Start failure leaves a previous process's fq untouched.
+	hostTouched bool
+	// lifecycleSeq increments on every lifecycle state transition so flow
+	// scans performed outside c.mu can detect concurrent mutations.
+	lifecycleSeq uint64
+	lastTotal    bpfdp.Counters
+	swaps        uint64
+	epoch        string
+	loads        uint64
 	// persistFatal latches once durable state could not be written: no
 	// further transition is authorized until the process restarts.
 	persistFatal atomic.Bool
@@ -282,6 +288,7 @@ func (c *Controller) Start(ctx context.Context) error {
 	if err := c.persistLocked(); err != nil {
 		return err
 	}
+	c.hostTouched = true
 	_, retained, retErr := c.dp.FlowStats(0)
 	if err := c.reconcileHostLocked(ctx, retained, retErr); err != nil {
 		return err
@@ -295,17 +302,16 @@ func (c *Controller) Start(ctx context.Context) error {
 	if c.activeNew != 0 {
 		c.log.Infof("restored active generation %d", c.activeNew)
 	}
-	c.started = true
 	return nil
 }
 
-// Close restores owned NIC offloads, removes our fq qdisc if Start completed,
-// and fences further lifecycle mutations.
+// Close restores owned NIC offloads, removes our fq qdisc if Start reached
+// host reconciliation, and fences further lifecycle mutations.
 func (c *Controller) Close(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
-	return c.host.close(ctx, c.started, c.persistLocked)
+	return c.host.close(ctx, c.hostTouched, c.persistLocked)
 }
 
 func (c *Controller) Descriptor() adapter.Descriptor {
@@ -322,6 +328,9 @@ func validateIdentity(identity adapter.Identity, artifactDigest string) error {
 	}
 	if identity.Revision == "" {
 		return errors.New("revision is required")
+	}
+	if len(identity.Revision) > 256 {
+		return errors.New("revision exceeds 256 bytes")
 	}
 	decoded, err := hex.DecodeString(identity.Digest)
 	if err != nil || len(decoded) != sha256.Size || identity.Digest != strings.ToLower(identity.Digest) {
@@ -415,6 +424,7 @@ func (c *Controller) prepareLocked(artifact adapter.Artifact, s *strategy.Strate
 		c.unloadLocked(id)
 		return 0, err
 	}
+	c.lifecycleSeq++
 	return id, nil
 }
 
@@ -577,6 +587,7 @@ func (c *Controller) activateLocked(ctx context.Context, id uint32, retained map
 	if old != 0 && old != id {
 		c.swaps++
 	}
+	c.lifecycleSeq++
 	c.log.Infof("new connections activated on generation %d", id)
 	return nil
 }
@@ -596,62 +607,90 @@ func (c *Controller) deactivateLocked(ctx context.Context) error {
 		c.restoreLocked(saved)
 		return errors.Join(fmt.Errorf("deactivate generation %d: %w", old, err), c.persistLocked())
 	}
+	c.lifecycleSeq++
 	c.log.Infof("new connections deactivated; generation %d draining", old)
 	return nil
 }
 
 // Drain counts a generation's live connections; at zero it is drained.
+// The flow scan runs outside c.mu, fenced by lifecycleSeq so a concurrent
+// activation/deactivation cannot cause a stale zero count to complete drain.
 func (c *Controller) Drain(ctx context.Context, identity adapter.ArtifactIdentity) (adapter.DrainResult, error) {
-	if err := ctx.Err(); err != nil {
-		return adapter.DrainResult{}, err
-	}
-	// Scan flows outside c.mu so /healthz and other RPCs never stall.
-	live, retained, err := c.dp.FlowStats(c.cfg.DrainIdleTimeout)
-	if err != nil {
-		return adapter.DrainResult{}, fmt.Errorf("count flows: %w", err)
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := c.mutableLocked(ctx); err != nil {
-		return adapter.DrainResult{}, err
-	}
-	id, gen, err := c.generationForIdentityLocked(identity)
-	if err != nil {
-		return adapter.DrainResult{}, err
-	}
-	if gen == nil {
-		return adapter.DrainResult{Complete: true}, nil
-	}
-	if c.activeNew == id {
-		return adapter.DrainResult{}, fmt.Errorf("%w: generation %d still accepts new connections", adapter.ErrLifecycleConflict, id)
-	}
-	n := live[id]
-	phase := PhaseDraining
-	if n == 0 {
-		phase = PhaseDrained
-	}
-	if gen.Phase != phase && gen.Phase != PhasePrepared {
-		before := gen.Phase
-		gen.Phase = phase
-		if err := c.persistLocked(); err != nil {
-			gen.Phase = before
+	for {
+		c.mu.Lock()
+		if err := c.mutableLocked(ctx); err != nil {
+			c.mu.Unlock()
 			return adapter.DrainResult{}, err
 		}
+		id, gen, err := c.generationForIdentityLocked(identity)
+		if err != nil {
+			c.mu.Unlock()
+			return adapter.DrainResult{}, err
+		}
+		if gen == nil {
+			c.mu.Unlock()
+			return adapter.DrainResult{Complete: true}, nil
+		}
+		if c.activeNew == id {
+			c.mu.Unlock()
+			return adapter.DrainResult{}, fmt.Errorf("%w: generation %d still accepts new connections", adapter.ErrLifecycleConflict, id)
+		}
+		seq := c.lifecycleSeq
+		c.mu.Unlock()
+
+		live, retained, err := c.dp.FlowStats(c.cfg.DrainIdleTimeout)
+		if err != nil {
+			return adapter.DrainResult{}, fmt.Errorf("count flows: %w", err)
+		}
+
+		c.mu.Lock()
+		if err := c.mutableLocked(ctx); err != nil {
+			c.mu.Unlock()
+			return adapter.DrainResult{}, err
+		}
+		if c.lifecycleSeq != seq {
+			c.mu.Unlock()
+			continue
+		}
+		gen = c.generations[id]
+		if gen == nil {
+			c.mu.Unlock()
+			return adapter.DrainResult{Complete: true}, nil
+		}
+		n := live[id]
+		phase := PhaseDraining
+		if n == 0 {
+			phase = PhaseDrained
+		}
+		if gen.Phase != phase && gen.Phase != PhasePrepared {
+			before := gen.Phase
+			gen.Phase = phase
+			if err := c.persistLocked(); err != nil {
+				gen.Phase = before
+				c.mu.Unlock()
+				return adapter.DrainResult{}, err
+			}
+			c.lifecycleSeq++
+		}
+		if err := c.reconcileHostLocked(ctx, retained, nil); err != nil {
+			c.mu.Unlock()
+			return adapter.DrainResult{}, err
+		}
+		c.mu.Unlock()
+		return adapter.DrainResult{Complete: n == 0, RemainingConnections: uint64(n)}, nil
 	}
-	if err := c.reconcileHostLocked(ctx, retained, nil); err != nil {
-		return adapter.DrainResult{}, err
-	}
-	return adapter.DrainResult{Complete: n == 0, RemainingConnections: uint64(n)}, nil
 }
 
 // Sweep deletes ended and orphaned flow table entries without holding c.mu
-// across the scan, then reconciles host settings.
+// across the scan, then reconciles host settings if no lifecycle transition
+// raced with the scan.
 func (c *Controller) Sweep(ctx context.Context) (int, error) {
 	c.mu.Lock()
 	if c.closed || ctx.Err() != nil {
 		c.mu.Unlock()
 		return 0, nil
 	}
+	seq := c.lifecycleSeq
 	c.mu.Unlock()
 
 	n, err := c.dp.Sweep()
@@ -662,7 +701,7 @@ func (c *Controller) Sweep(ctx context.Context) (int, error) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.mutableLocked(ctx) != nil {
+	if c.mutableLocked(ctx) != nil || c.lifecycleSeq != seq {
 		return n, nil
 	}
 	return n, c.reconcileHostLocked(ctx, retained, retErr)
@@ -716,6 +755,7 @@ func (c *Controller) GarbageCollect(ctx context.Context, keep []adapter.Artifact
 		if err := c.persistLocked(); err != nil {
 			return err
 		}
+		c.lifecycleSeq++
 	}
 	return c.reconcileHostLocked(ctx, retained, nil)
 }
@@ -818,15 +858,19 @@ func (c *Controller) DNA() string {
 	return ""
 }
 
-// Snapshot sums the counters of every generation this process loaded.
+// Snapshot sums the counters of every generation this process loaded,
+// retaining the last successful sample on a transient map read error.
 func (c *Controller) Snapshot() engine.Snapshot {
+	total, err := c.dp.Total()
 	c.mu.Lock()
 	swaps := c.swaps
-	c.mu.Unlock()
-	total, err := c.dp.Total()
 	if err != nil {
 		c.log.Errorf("read datapath counters: %v", err)
+		total = c.lastTotal
+	} else {
+		c.lastTotal = total
 	}
+	c.mu.Unlock()
 	return engine.SnapshotOf(total, swaps)
 }
 

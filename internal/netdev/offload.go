@@ -113,21 +113,22 @@ func (o *Original) Summary() string {
 		strings.Join(o.Features, " "), strings.Join(o.skipped, " "), gso)
 }
 
-// Restore re-enables the features owned by the controller. Failures are collected
-// rather than returned on the first one: a partial restore is better than
-// stopping halfway, and the caller logs rather than aborts — the sidecar is on
-// its way out by the time this runs.
+// Restore re-enables the features owned by the controller. Failures are
+// collected rather than returned on the first one. The ownership record is
+// kept intact on partial failure so a subsequent Disable re-applies every
+// owned setting and a retry can complete restoration.
 func (o *Original) Restore(ctx context.Context, ethtoolPath string) error {
 	if o == nil {
 		return nil
 	}
 	var gsoErr error
 	if o.GSOMaxSegs > 1 {
-		if gsoErr = SetGSOMaxSegs(o.Interface, o.GSOMaxSegs); gsoErr == nil {
-			o.GSOMaxSegs = 0
-		}
+		gsoErr = SetGSOMaxSegs(o.Interface, o.GSOMaxSegs)
 	}
 	if len(o.Features) == 0 {
+		if gsoErr == nil {
+			o.GSOMaxSegs = 0
+		}
 		return gsoErr
 	}
 	if ethtoolPath == "" {
@@ -146,11 +147,15 @@ func (o *Original) Restore(ctx context.Context, ethtoolPath string) error {
 			failed = append(failed, f)
 		}
 	}
-	o.Features = append(o.Features[:0], failed...)
-	if len(failed) > 0 {
-		return errors.Join(gsoErr, fmt.Errorf("could not re-enable offloads on %s: %s", o.Interface, strings.Join(failed, " ")))
+	if len(failed) > 0 || gsoErr != nil {
+		if len(failed) > 0 {
+			return errors.Join(gsoErr, fmt.Errorf("could not re-enable offloads on %s: %s", o.Interface, strings.Join(failed, " ")))
+		}
+		return gsoErr
 	}
-	return gsoErr
+	o.GSOMaxSegs = 0
+	o.Features = o.Features[:0]
+	return nil
 }
 
 // Capture records the exact known-on offloads before mutation.

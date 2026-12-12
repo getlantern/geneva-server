@@ -315,8 +315,12 @@ func (c *compiler) emitFunc() *Func {
 			CallTo(res, fnWriteOut, s),
 			If(Ge(res, Const(ErrRuntime)),
 				c.stat(StatEmitFailed, Const(1)),
-				// The skb may hold a partial write; it cannot be sent.
-				If(Ne(last, Const(0)), Return(Const(emitDrop))),
+				// If nothing was sent and the skb is still clean, pass the
+				// original; otherwise the skb may hold a partial write.
+				If(Ne(last, Const(0)),
+					If(AndC(Eq(r.mget(mDirty), Const(0)), Eq(r.mget(mSent), Const(0))),
+						Return(Const(emitPass))),
+					Return(Const(emitDrop))),
 				Return(Const(emitNext)),
 			),
 		),
@@ -613,7 +617,7 @@ func (c *compiler) tamperTCP(ta *actions.TamperAction, s int32) ([]Stmt, error) 
 			return nil, fmt.Errorf("%w: add mode on TCP load", ErrUnsupported)
 		}
 		flags |= tfLoad
-		plen, stage, err := c.loadValue(ta)
+		plen, stage, err := c.loadValue(ta, 40)
 		if err != nil {
 			return nil, err
 		}
@@ -672,7 +676,9 @@ func optionReplaceBytes(v string, n int) []byte {
 }
 
 // loadValue stages a load tamper's payload in slot V and returns its length.
-func (c *compiler) loadValue(ta *actions.TamperAction) (Expr, []Stmt, error) {
+// hdrReserve is the minimum header space that will be prepended to the payload
+// when reassembling the packet into a slot.
+func (c *compiler) loadValue(ta *actions.TamperAction, hdrReserve int) (Expr, []Stmt, error) {
 	if ta.Mode == actions.TamperCorrupt {
 		return lP, []Stmt{
 			HelperTo(lP, asm.FnGetPrandomU32),
@@ -681,8 +687,9 @@ func (c *compiler) loadValue(ta *actions.TamperAction) (Expr, []Stmt, error) {
 		}, nil
 	}
 	b := []byte(ta.NewValue)
-	if len(b) > int(c.t.Layout.SlotSize) {
-		return nil, nil, fmt.Errorf("%w: load tamper value (%d bytes) exceeds slot size (%d)", ErrUnsupported, len(b), c.t.Layout.SlotSize)
+	maxPay := int(c.t.Layout.SlotSize) - hdrReserve
+	if len(b) > maxPay {
+		return nil, nil, fmt.Errorf("%w: load tamper value (%d bytes) exceeds maximum payload (%d)", ErrUnsupported, len(b), maxPay)
 	}
 	return Const(uint64(len(b))), c.stageBytes(b), nil
 }
@@ -786,7 +793,7 @@ func (c *compiler) tamperIP(ta *actions.TamperAction, s int32) ([]Stmt, error) {
 		flags |= ifAddr
 	case "load":
 		flags |= ifLoad
-		plen, stage, err := c.loadValue(ta)
+		plen, stage, err := c.loadValue(ta, 20)
 		if err != nil {
 			return nil, err
 		}

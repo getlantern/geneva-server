@@ -554,6 +554,14 @@ func canarySample(l2 int32, in bool, dropped asm.Instructions) asm.Instructions 
 		asm.Mov.Imm(asm.R4, CanarySampleBytes),
 		asm.StoreMem(asm.RFP, dsSample, asm.R4, asm.Word).WithSymbol("sample_len"),
 		asm.StoreImm(asm.RFP, dsSample+4, int64(dir), asm.Word),
+		asm.Mov.Imm(asm.R1, 0),
+	}
+	// Zero the fixed-size payload buffer so short packets never leak
+	// uninitialized stack bytes into the ring buffer.
+	for off := int16(0); off < CanarySampleBytes; off += 8 {
+		out = append(out, asm.StoreMem(asm.RFP, dsSample+8+off, asm.R1, asm.DWord))
+	}
+	out = append(out,
 		asm.Mov.Reg(asm.R1, asm.R6),
 		asm.Mov.Imm(asm.R2, l2),
 		asm.Mov.Reg(asm.R3, asm.RFP),
@@ -567,7 +575,7 @@ func canarySample(l2 int32, in bool, dropped asm.Instructions) asm.Instructions 
 		asm.Mov.Imm(asm.R4, 0),
 		asm.FnRingbufOutput.Call(),
 		asm.JEq.Imm(asm.R0, 0, "sample_done"),
-	}
+	)
 	out = append(out, dropped...)
 	return append(out, asm.Mov.Imm(asm.R0, 0).WithSymbol("sample_done"))
 }

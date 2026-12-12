@@ -23,9 +23,9 @@ func NewKernelSource(read func() ([]uint64, error)) *KernelSource {
 }
 
 func (k *KernelSource) load() [eventCount]uint64 {
-	counts, err := k.read()
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	counts, err := k.read()
 	if err == nil {
 		for e := Event(0); e < eventCount && int(e) < len(counts); e++ {
 			k.last[e] = counts[e]

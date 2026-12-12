@@ -34,6 +34,10 @@ type stateStore struct {
 	syncDir  func(string) error
 }
 
+func (s stateStore) maxBytes() int64 {
+	return int64(s.maxGens)*(maxGenerationArtifact+4096) + 4096
+}
+
 func (s stateStore) load() (*persistedState, error) {
 	if s.path == "" {
 		return nil, nil
@@ -47,7 +51,7 @@ func (s stateStore) load() (*persistedState, error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	limit := int64(s.maxGens)*(maxGenerationArtifact+4096) + 4096
+	limit := s.maxBytes()
 	b, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		return nil, &operationalError{err: fmt.Errorf("read adapter state: %w", err)}
@@ -83,6 +87,9 @@ func (s stateStore) save(st persistedState) error {
 		return err
 	}
 	b = append(b, '\n')
+	if int64(len(b)) > s.maxBytes() {
+		return fmt.Errorf("serialized adapter state (%d bytes) exceeds %d-byte limit", len(b), s.maxBytes())
+	}
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("create adapter state directory: %w", err)
