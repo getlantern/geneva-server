@@ -9,7 +9,9 @@
 # The headline column is CPU-SEC/GiB, not MiB/s. A docker bridge has no link
 # ceiling, so throughput here says more about the host than about the sidecar,
 # while CPU per byte moved is the quantity that decides whether a 1-vCPU VPS can
-# carry a strategy at line rate.
+# carry a strategy at line rate. The datapath runs in the kernel's softirq
+# context, not in the sidecar process, so CPU is the whole host's busy time;
+# the no-sidecar row is the baseline every other row is read against.
 #
 # Units are binary throughout — GiB and MiB/s — because that is what the byte
 # counts actually are.
@@ -19,9 +21,6 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-# The compose mount needs the file to exist before the sidecar starts; it is
-# rewritten per condition and deliberately not tracked.
-: > strategy.dna
 COMPOSE=(docker compose -f docker-compose.yml)
 source ../scripts/harness-lib.sh
 
@@ -31,32 +30,29 @@ STREAMS="${2:-1}"
 BYTES=$(( GIB * (1 << 30) / STREAMS ))
 
 HANDSHAKE='[TCP:flags:S]-duplicate-| \/'
-# One packet in, one packet out, on every data packet: the common manipulation,
-# and the one the in-queue modified verdict is meant to make cheap.
+# One packet in, one packet out, on every data packet: the common manipulation.
 TAMPER_ALL='[TCP:flags:PA]-tamper{TCP:window:replace:100}-| \/'
 # Two packets out on every data packet: the worst case, since the extra packet
-# has to reach the wire through the raw socket.
+# is a clone that goes through the device queue again.
 DUP_ALL='[TCP:flags:PA]-duplicate-| \/'
 
 results=()
+# BASELINE_CPU is the no-sidecar row's host CPU seconds.
+BASELINE_CPU=''
 
 # SIDECAR_EXPECTED says whether a sidecar should be answering. While it is "1",
 # telemetry that cannot be collected aborts the run instead of reading as zero:
-# a stopped sidecar reporting 0 CPU and 0 packets looks exactly like the ideal
-# result, and a stale container left by an interrupted run silently produced a
-# wrong baseline row once already.
+# a stopped sidecar reporting 0 packets looks exactly like the ideal result.
 SIDECAR_EXPECTED=0
 
-# sidecar_cpu prints the sidecar's cumulative CPU seconds (utime+stime of PID 1,
-# which is geneva-server itself), or 0 when no sidecar is expected to be running.
-sidecar_cpu() {
-  local ticks hz
-  if ! ticks=$("${COMPOSE[@]}" exec -T sidecar awk '{print $14+$15}' /proc/1/stat 2>/dev/null); then
-    [[ "$SIDECAR_EXPECTED" == "1" ]] && { echo "cannot read sidecar CPU while a sidecar is expected" >&2; exit 1; }
-    ticks=0
-  fi
+# host_cpu prints the host's cumulative busy CPU seconds (all CPUs, every
+# state but idle and iowait) from /proc/stat, which a container reads
+# unvirtualised.
+host_cpu() {
+  local hz
   hz=$(getconf CLK_TCK)
-  awk -v t="${ticks:-0}" -v hz="$hz" 'BEGIN{printf "%.3f", t/hz}'
+  "${COMPOSE[@]}" exec -T client awk -v hz="$hz" \
+    '$1 == "cpu" { printf "%.3f", ($2+$3+$4+$7+$8+$9)/hz; exit }' /proc/stat
 }
 
 # packets_in prints the engine's cumulative packet count, or 0 when no sidecar
@@ -71,21 +67,23 @@ packets_in() {
   echo "${out:-0}"
 }
 
-# measure runs one condition and appends a table row: label, MiB/s, sidecar CPU
-# seconds per GiB, and nanoseconds of sidecar CPU per steered packet.
+# measure runs one condition and appends a table row: label, MiB/s, host CPU
+# seconds per GiB, and nanoseconds of host CPU above the baseline per
+# processed packet.
 measure() {
   local label="$1"
   local cpu0 cpu1 pkt0 pkt1 mbps cpu_s
-  cpu0=$(sidecar_cpu); pkt0=$(packets_in)
+  cpu0=$(host_cpu); pkt0=$(packets_in)
   mbps=$("${COMPOSE[@]}" exec -T client /usr/local/bin/bulk \
            -get http://server:8080 -bytes "$BYTES" -streams "$STREAMS" | tail -1)
-  cpu1=$(sidecar_cpu); pkt1=$(packets_in)
+  cpu1=$(host_cpu); pkt1=$(packets_in)
 
   cpu_s=$(awk -v a="$cpu0" -v b="$cpu1" 'BEGIN{printf "%.3f", b-a}')
   local per_gb ns_pkt pkts
   per_gb=$(awk -v c="$cpu_s" -v g="$GIB" 'BEGIN{printf "%.3f", (g>0)?c/g:0}')
   pkts=$(( pkt1 - pkt0 ))
-  ns_pkt=$(awk -v c="$cpu_s" -v p="$pkts" 'BEGIN{printf "%.0f", (p>0)?c*1e9/p:0}')
+  [[ -z "$BASELINE_CPU" ]] && BASELINE_CPU="$cpu_s"
+  ns_pkt=$(awk -v c="$cpu_s" -v b="$BASELINE_CPU" -v p="$pkts" 'BEGIN{printf "%.0f", (p>0)?(c-b)*1e9/p:0}')
   printf '  %-26s %8s MiB/s  cpu %6ss   %6s s/GiB  %9s pkts   %5s ns/pkt\n' \
     "$label" "$mbps" "$cpu_s" "$per_gb" "$pkts" "$ns_pkt"
   results+=("$(printf '%-26s|%8s|%7s|%9s|%6s' "$label" "$mbps" "$per_gb" "$pkts" "$ns_pkt")")
@@ -127,9 +125,9 @@ stop_sidecar() {
 }
 
 # Start from a torn-down stack. An interrupted run can leave the server's
-# network namespace de-offloaded (an older sidecar build never restored the NIC),
-# and on a veth pair that alone costs several times the throughput — enough to
-# make every row in the table wrong in the same direction.
+# network namespace de-offloaded, and on a veth pair that alone costs several
+# times the throughput — enough to make every row in the table wrong in the
+# same direction.
 "${COMPOSE[@]}" --profile tools down -v --remove-orphans >/dev/null 2>&1 || true
 
 step "Build images and start the bulk server (no sidecar yet)"
@@ -141,7 +139,7 @@ step "Build images and start the bulk server (no sidecar yet)"
 "${COMPOSE[@]}" --profile tools up -d client >/dev/null
 
 # Remove, not stop: a sidecar left behind by an interrupted run would still be
-# steering, and the baseline row would silently measure the old build.
+# attached, and the baseline row would silently measure the old build.
 "${COMPOSE[@]}" rm -sf sidecar >/dev/null 2>&1 || true
 
 step "Baseline: $GIB GiB over $STREAMS stream(s), sidecar absent"
@@ -158,8 +156,8 @@ put "$DUP_ALL"; measure "eval/duplicate-every-packet"
 stop_sidecar
 
 # Prod starts inactive and is activated through the same lifecycle.
-# The last row is the rollback path: deactivation takes the box back off the data
-# path rather than leaving it steering packets it no longer manipulates.
+# The last row is the rollback path: after deactivation new connections get no
+# generation, and the dispatcher only looks them up.
 step "mode=prod"
 start_sidecar prod "$HANDSHAKE"
 measure "prod/handshake-only"
@@ -169,5 +167,5 @@ put ""; measure "prod/rolled-back-to-empty"
 stop_sidecar
 
 step "Summary"
-printf '%-26s|%8s|%7s|%9s|%6s\n' "CONDITION" "MiB/s" "CPU s/GiB" "PACKETS" "ns/pkt"
+printf '%-26s|%8s|%7s|%9s|%6s\n' "CONDITION" "MiB/s" "host CPU s/GiB" "PACKETS" "ns/pkt over baseline"
 printf '%s\n' "${results[@]}"

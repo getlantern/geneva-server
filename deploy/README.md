@@ -2,50 +2,88 @@
 
 The sidecar follows the `lantern-box` / `datacap` / `httpproxy` deployment
 pattern: a single static binary shipped in a slim image (or as a systemd unit on
-a provisioned VPS), running alongside the proxy it steers.
+a provisioned VPS), running alongside the proxy whose traffic it shapes.
 
-## Runtime dependencies
+## Host requirements
 
-Installed on the host / in the image (see the root `Dockerfile`):
-
-- **nftables** (`nft`) — the runtime programs and tears down its own table.
-- **ethtool** — used with `--iface` to disable NIC offloads on the steered link.
+- **Linux 6.6 or later** with BTF (`/sys/kernel/btf/vmlinux`). The datapath
+  attaches with tcx links and reads the skb's checksum state through
+  `bpf_cast_to_kern_ctx`; startup refuses an older kernel with an error.
+- **bpffs** mounted at `/sys/fs/bpf` (systemd mounts it by default). The flow
+  table is pinned under `--bpffs-dir` (default `/sys/fs/bpf/geneva-server`).
+- **ethtool**, used to turn off the NIC offloads on `--iface` (see below).
+- **No DNAT of the proxy port on this host.** The inbound dispatcher assigns a
+  connection only when `bpf_fib_lookup` says the SYN's destination is local,
+  so a host that forwards the same port for others leaves their connections
+  alone. It runs at tcx, before netfilter, and sees the address the client
+  dialled: with a DNAT rule for the port (Docker's `-p`, kube-proxy), a
+  connection the host forwards elsewhere passes the check and is processed as
+  this host's own. Run the proxy on the host's address, in the network
+  namespace the sidecar attaches to.
 
 ## Capabilities
 
-The sidecar needs exactly two Linux capabilities, and the deployment must grant
-no more:
+The sidecar runs as a non-root user with three capabilities and no more:
 
-| Capability      | Why                                                        |
-| --------------- | ---------------------------------------------------------- |
-| `CAP_NET_ADMIN` | program nftables, set the reinjection `SO_MARK`, `ethtool` |
-| `CAP_NET_RAW`   | open the raw socket used to reinject outbound packets      |
+| Capability      | Why                                                              |
+| --------------- | ---------------------------------------------------------------- |
+| `CAP_BPF`       | create maps and load programs                                    |
+| `CAP_PERFMON`   | the verifier admits reads of the kernel's skb only with it       |
+| `CAP_NET_ADMIN` | attach at tcx, `ethtool`, set `gso_max_segs`, manage the qdisc   |
 
-In Docker: `--cap-add=NET_ADMIN --cap-add=NET_RAW`. Under systemd: see
-`geneva-server.service` (`AmbientCapabilities`). No `--privileged`, no root
-filesystem access, no other caps — the sidecar's blast radius stays off the
-proxy's.
+Under systemd: see `geneva-server.service` (`AmbientCapabilities`). In Docker:
+`--cap-add=BPF --cap-add=PERFMON --cap-add=NET_ADMIN`, plus a seccomp profile
+that allows `bpf(2)` (Docker's default allows it only with `CAP_SYS_ADMIN`), and
+a bpffs volume writable by the sidecar's UID; `e2e/docker-compose.yml` shows
+both. No `--privileged`.
 
 ## Why `--iface` matters
 
-NFQUEUE hands userspace packets from the kernel's egress path, *before*
-segmentation and checksum offload run. Without disabling those offloads a queued
-"packet" can be a super-segment many times the MTU, with a placeholder checksum —
-neither of which survives raw-socket reinjection. `--iface <dev>` makes the
-sidecar run `ethtool -K` to turn the offloads off, so NFQUEUE yields real,
-MTU-sized, fully-checksummed packets. Always set it to the interface carrying the
-proxy's traffic.
+The datapath attaches to `--iface`, the interface carrying the proxy's
+traffic. A Geneva strategy acts on the segments that go on the wire, but the
+egress hook runs before segmentation and the ingress hook after receive
+coalescing. So while a generation is serving, the sidecar:
 
-RX checksum verification is left unchanged, including on virtio NICs that report
-`rx-checksumming: on [fixed]`. It verifies received checksums without replacing
-the bytes in the packet. NFQUEUE explicitly clears GSO delivery, so the kernel
-segments queued GSO packets and completes partial checksums before copying them
-to userspace. Segmentation and TX offloads remain mandatory checks. See the
-[Linux checksum contract](https://www.kernel.org/doc/html/latest/networking/checksum-offloads.html)
-and [NFQUEUE copy path](https://github.com/torvalds/linux/blob/v6.12/net/netfilter/nfnetlink_queue.c).
+- turns off GSO, TSO, GRO, LRO, UFO, scatter-gather and TX checksum offload with
+  `ethtool -K`, recording which were on so it restores exactly those;
+- lowers the interface's `gso_max_segs` to 1, because TCP builds GSO
+  super-segments for software segmentation even with every offload off, and
+  a connection reads the value when it is set up.
 
-The offloads come down only while something is actually being steered, and go
-back up when it stops — a sidecar with no strategy leaves the NIC alone.
+A super-segment that still reaches a program (a connection from before the
+change, or a veth peer's TSO skb) passes unprocessed and counts as an error.
+RX checksum verification is left on, including on virtio NICs that report
+`rx-checksumming: on [fixed]`: it does not change packet bytes.
+
+The offload changes are persisted in the adapter state before they are made.
+Both changes are undone once no active or draining generation needs them and no
+drained one has a connection left in the flow table, or at once when the
+sidecar stops. A generation stays draining until a drain call finds it empty;
+the sweep does not advance it. While the sidecar runs, `fq` is removed only by a reconciliation
+(the 30-second sweep, or an activation or rollback that switches generation, a
+drain of a known generation, or GC) at least 10 seconds after one first found no
+generation needing it, for the packets it still holds. The state does not
+record `fq`: its handle `6e76:` marks it as the sidecar's, so a sidecar removes
+an fq a previous one installed, only that fq is ever removed, and the sidecar
+never replaces a root someone else installed. Run one sidecar per interface:
+offloads and `fq` belong to the interface, and a second sidecar on it would
+remove the first one's `fq`. A sidecar whose first read of the root qdisc
+fails, that cannot read its state or a generation the state names for an
+operational reason, or that is configured with another `--iface` than the one
+the state records the offloads for, refuses to start and leaves the offloads
+and `fq` for the next start. One that fails later, applying the offloads or
+`fq` its generations need, tries to restore the offloads as it stops, logging
+any failure, and leaves `fq` for the next start to remove. An
+`fq` left on an interface the sidecar is no longer configured with stays there;
+remove it with `tc qdisc del dev <iface> root handle 6e76:`. A sidecar with no
+strategy changes nothing on the NIC, apart from undoing what a previous sidecar
+left behind: the offloads its state records, and its `fq`.
+
+A generation that uses `sleep` sets each delayed packet's delivery time, which
+only the `fq` qdisc honours. While one is serving, the sidecar installs `fq` as
+the root qdisc unless the root already honours delivery times (`fq`, or `mq`
+with `fq` children), and removes it afterwards. It refuses to replace a root
+qdisc an operator configured.
 
 ## Modes
 
@@ -69,9 +107,9 @@ back up when it stops — a sidecar with no strategy leaves the NIC alone.
     --control-addr=127.0.0.1:8092
   ```
 
-Both modes use immutable per-connection generations. Existing flows retain
-their conntrack generation through drain and rollback. Normal production startup
-is inactive and accepts desired state through v1.
+Both modes use immutable per-connection generations. An existing connection
+keeps its generation through activation, rollback and drain. Normal production
+startup is inactive and accepts desired state through v1.
 
 The control API is unauthenticated, so it must not listen on `0.0.0.0`. If an
 overlay agent needs to reach it remotely, bind only a
@@ -88,10 +126,10 @@ Bind `--control-addr` to a private address (localhost or a management network).
 | `GET /canary`   | eval only | per-market captured field-value pool                        |
 | `GET /v1/adapter/descriptor` / `POST /v1/adapter/verify` | both | generic numeric v1 capabilities / artifact validation |
 | `POST /v1/adapter/prepare` | both | validate and persist an immutable identity-bound deployment |
-| `POST /v1/adapter/activate-for-new-connections` | both | stage union scopes, then flip new SYNs |
+| `POST /v1/adapter/activate-for-new-connections` | both | assign new SYNs to a prepared generation |
 | `POST /v1/adapter/deactivate-for-new-connections` | both | identity-fenced stop of new assignments |
 | `GET /v1/adapter/status` | both | generic active/prepared/draining identity state |
-| `POST /v1/adapter/drain` / `POST /v1/adapter/garbage-collect` | both | bounded count, then keep-set collection |
+| `POST /v1/adapter/drain` / `POST /v1/adapter/garbage-collect` | both | live connections from the flow table, then keep-set collection |
 | `POST /v1/adapter/rollback` | both | restage a complete previous-known-good artifact |
 
 There is no scrape endpoint. Counters are exported as OTLP metrics to the box's
@@ -112,7 +150,7 @@ numeric fields, keep-set GC, and retry semantics.
 Export is opt-in via the standard `OTEL_EXPORTER_OTLP_*` environment variables,
 set in `/etc/geneva-server/geneva.env` alongside `GENEVA_ARGS`. With no endpoint
 configured the sidecar starts normally with metrics disabled — a box whose
-collector is not up yet still steers traffic.
+collector is not up yet still serves its strategy.
 
 ```sh
 OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://127.0.0.1:4318/v1/metrics
@@ -140,9 +178,9 @@ https://github.com/getlantern/geneva-server/releases/download/v<ver>/geneva-serv
 The package installs `/usr/local/bin/geneva-server`, the systemd unit at
 `/usr/lib/systemd/system/geneva-server.service`, an empty
 `/etc/geneva-server` (mode `0750`, group `geneva-server`), and depends on
-`nftables` and `ethtool`. Its preinstall script creates the `geneva-server`
-system account the unit runs as — without it systemd cannot deliver the two
-ambient capabilities.
+`ethtool`. Its preinstall script creates the `geneva-server` system account the
+unit runs as — without it systemd cannot deliver the ambient capabilities.
+Removing the package stops the service and deletes the pinned flow table.
 
 The unit ships **disabled**: it cannot start until the deployment has written
 `/etc/geneva-server/geneva.env`. So
@@ -161,9 +199,8 @@ overwritten, so a published tag stays installable forever; there is no mutable
 
 Mirror the `lantern-box` provisioning flow:
 
-1. Install the `.deb` for the target tag. `nftables` and `ethtool` come in as
-   dependencies, so cloud-init does not install them separately (the
-   `Dockerfile` bakes them into the image path instead).
+1. Install the `.deb` for the target tag. `ethtool` comes in as a dependency
+   (the `Dockerfile` bakes it into the image path instead).
 2. Write `/etc/geneva-server/geneva.env` with `GENEVA_ARGS=...` and the
    `OTEL_EXPORTER_OTLP_*` endpoint. It must be readable by the `geneva-server` account
    (`root:geneva-server`, mode `0640`); the unit's `ProtectSystem=strict` makes
@@ -172,195 +209,94 @@ Mirror the `lantern-box` provisioning flow:
 3. `systemctl enable --now geneva-server.service`. `enable` alone would leave
    the sidecar stopped until the next boot.
 
-In eval mode the sidecar starts with no strategy, steering nothing at all, until
-the overlay agent prepares and activates an artifact through v1. A strategy
-file is populated by the versioned lifecycle.
-
-The nftables rules are runtime-owned: the sidecar programs its table from the
-loaded strategy and deletes it on stop, so provisioning must **not** install
-steering rules itself.
+In eval mode the sidecar starts with no strategy, processing nothing, until the
+overlay agent prepares and activates an artifact through v1.
 
 The systemd unit creates `/var/lib/geneva-server` for the default
 `--adapter-state-file`; authoritative production rejects an empty path. This
-0600 v2 file contains the DNA, phase, identity, and exact adapter protocol,
-schema, and required runtime metadata of every live generation. Restart rebuilds
-and validates all artifacts against the installed descriptor before loading any
-assignment. Incompatible, metadata-less v1, or corrupt state is durably renamed
-to a quarantine file. The local lifecycle remains reachable for remediation but
-reports `unsafe`, `/healthz` returns unhealthy, no new generation is assigned,
-and unknown flows bypass userspace. The overlay manager can repair with its
-normal newer-snapshot `Prepare` → `Verify` → `ActivateForNewConnections`
-sequence after Geneva freshly proves exact neutral kernel state and snapshots
-conntrack; rollback remains available for a full known-good fallback. This proof
-is process-local, repeated after every restart, and retryable in the same process
-after transient startup proof failure or completed integrity reconciliation. Do
-not edit or delete conntrack marks. Missing-engine signals are never coalesced
-away merely because the adapter is already unsafe: a monotonic fault epoch
-invalidates startup and recovery proofs, and retained live engines are rebuilt
-and checked against durable DNA before activation can clear unhealthy state.
+0600 file holds the DNA, phase, identity, and exact adapter protocol, schema,
+and required runtime metadata of every live generation, plus the offload
+and `gso_max_segs` changes the sidecar owns. Restart recompiles every
+generation from it and validates each artifact against the installed
+descriptor before restoring the active one. Incompatible or corrupt state, or
+a strategy the verifier now rejects, is durably renamed to a quarantine file: the sidecar starts with no generations,
+reports `unsafe`, `/healthz` returns 503, and the lifecycle stays reachable.
+The next successful `Prepare` → `Verify` → `ActivateForNewConnections`
+clears it.
 
-### Conntrack mark reservation and drain
+### Generations, the flow table and drain
 
-The adapter reserves conntrack mask `0xfffff000` as `0x67GGGxxx`. `GGG` is a
-12-bit generation ID and all low 12 bits are preserved. The audit found these
-current Lantern users: `docker/src/socks-proxy/start.sh` uses packet marks
-`0x438`/1088 for TPROXY, while phost's iptables/gateway updater uses low-valued
-packet marks (route tables start at 745). No current Lantern rule saves those
-marks to conntrack. Geneva still preserves them deliberately: SYN assignment is
-`(ct mark & ~0xfffff000) | 0x67GGG000`, guarded so a foreign nonzero value in
-the reserved mask is never replaced, while NFQUEUE conntrack metadata supplies
-the generation without changing the skb mark. Ordinary verdicts, no-listener bypass
-and queue-full fail-open therefore retain exact external marks, and coincidental
-foreign `0x67...` packet marks are untouched. Raw reinjection keeps NFQUEUE's
-exact original routing `SO_MARK` (`0x438`, `0x440`, or phost value) and avoids
-requeue through the dedicated service socket UID.
-A foreign nonzero value inside the reserved
-high 20 bits is left alone and the connection is not steered.
+Each generation is a pair of compiled programs (one per direction) with its
+own gas counters and statistics. The inbound dispatcher gives a connection the
+active generation when it sees the client's SYN and records it in the flow
+table, a BPF LRU hash of `--flow-table-size` entries (default 262144). Every
+later packet of the connection, in both directions, runs that generation's
+program. A connection with no entry (one that predates activation, or one the
+LRU evicted from a full table) passes unprocessed; it is never given another
+generation's strategy. Changing `--flow-table-size` replaces the pinned table
+at the next start, so open connections pass unprocessed after it.
 
-Drain/status read conntrack over netlink, filter by the full Geneva generation
-mask, then by original IPv4/TCP destination port. GC refuses an active
-generation or any nonzero result. An ESTABLISHED flow idle longer than
-`--drain-idle-timeout` (default 5m, 0 disables) no longer holds a drain open:
-a connection the path killed without a FIN (a censor dropping it after the
-handshake, a client that vanished) stays ESTABLISHED in conntrack for
-`nf_conntrack_tcp_timeout_established`, five days by default. Idleness comes
-from the entry's own timer, which restarts on every packet, so a live
-connection holds the drain however long it lasts. A flow that is
-retransmitting or has unacknowledged data runs on the much shorter
-`nf_conntrack_tcp_timeout_max_retrans` / `_unacknowledged` timer instead,
-which says nothing about idle time, so it keeps holding the drain until that
-timer expires the entry. ID allocation still counts
-every entry, idle or not, so an ID is never reused while one carries its mark. IDs are bounded to 1..4095 and cannot be
-changed in place; an ID becomes reusable only after zero-flow GC, so wraparound
-cannot bind an old conntrack entry to new DNA. Startup also reserves every live
-orphan ID found in the namespace. Restaging an absent rollback artifact takes a
-fresh bounded full dump and allocates only an ID proven to have zero flows;
-unknown orphan IDs never enter the union rules or engine registry.
+The flow table is pinned, so it outlives the process: after a restart or
+upgrade, open connections continue on their generation, unless the new process
+replaces a table that differs from its own (map type, flags, capacity, key size
+or entry size), or its start sweep removes their entry: one that has ended, or
+whose generation it did not reload (state missing, or quarantined, for example
+after a runtime version change). While no process
+is running, nothing is attached and traffic passes untouched. A second process
+cannot attach over the same `--bpffs-dir`; the directory is held under an
+exclusive lock and the second one exits with an error.
+
+Drain counts a generation's live connections from the flow table. A connection
+stops counting once it is reset, both sides have sent FIN, it has been
+half-closed and silent for two minutes, or it has been silent for
+`--drain-idle-timeout` (default 5m, 0 disables). The idle limit covers
+connections the path killed without a FIN: a censor dropping one after the
+handshake, or a client that vanished. A sweep every 30 seconds removes ended
+flows. GC refuses an active generation or one with live connections; when it
+unloads a generation it deletes the generation's remaining entries, so a
+reused ID (1..4095) never inherits flows.
 
 At most three generations are retained by default; change this deliberately
-with `--max-generations` (1..32). The handshake-scoped and every-packet subsets
-also have separate `--max-scoped-generations` (default three) and
-`--max-every-packet-generations` (default two) limits. Prepare rejects when any
-applicable budget is full, and status exposes the generation resource class.
-Lifecycle status reports authoritative connection counts and bare lowercase
-SHA-256 hex digests, never raw DNA. `/healthz` uses the cached lifecycle view and
-does not dump conntrack, keeping routine probes bounded; an integrity latch
-returns HTTP 503 while the local rollback endpoints remain available.
-Generic recovery Prepare/Verify endpoints also remain available, but health
-stays 503 until a safely staged activation succeeds.
+with `--max-generations` (1..32). Prepare rejects when the budget is full.
+Lifecycle status reports connection counts and bare lowercase SHA-256 hex
+digests, never raw DNA. `/healthz` uses the cached lifecycle view and does not
+walk the flow table; an integrity latch returns HTTP 503 while the local
+rollback endpoints remain available.
 
-## What gets steered
+## What a packet costs
 
-Steering follows the strategy, because the NFQUEUE round trip — not the
-manipulation — is what the sidecar costs. Measured on a 1-vCPU box running
-vless+REALITY, queueing every packet on the proxy's port cost 76% of a bulk
-transfer's throughput *with no strategy loaded*, while a strategy that duplicated
-every data packet cost only ~4% more than that.
+The dispatcher runs on every packet of the interface and returns at once for
+anything that is not IPv4/TCP to or from the proxy's port. For the port's
+traffic it does one flow-table lookup and a tail call. A generation program
+evaluates every trigger, then builds and emits only what matched. `make bench`
+measures generation programs with `BPF_PROG_TEST_RUN`; on a Ryzen 9 7950X3D, a
+segment that matches no trigger costs about 94 ns, a drop 151 ns, a window
+tamper 516 ns, an MSS option tamper 675 ns, and an 8-byte TCP segmentation
+4.4 µs. `make bench-e2e` measures throughput and host CPU per GiB over Docker
+networking.
 
-A Geneva strategy hands back any packet its triggers do not match, byte for byte.
-So the rules are narrowed to what can match:
-
-| Strategy | Steered |
-| --- | --- |
-| no strategy (eval boot, or `PUT ""`) | nothing: no table, no rules, offloads untouched |
-| triggers on TCP flags, e.g. `[TCP:flags:S]` | only those flag combinations, per direction |
-| an outbound-only forest | outbound only; inbound stays in the kernel |
-| a trigger nftables cannot express (`TCP:load`, `IP:ttl`, options) | everything on the port, in that direction |
-
-`GET /healthz` reports this under `steering`, which is where to look first when a
-box is unexpectedly fast or slow:
-
-```json
-"steering": {"steering": true, "outbound": "flags&0xff==0x02", "inbound": "none", "offloads_disabled": true}
-```
-
-### Cost of a strategy that touches every packet
-
-A strategy whose triggers match bulk data cannot be scoped away — those packets
-genuinely have to reach userspace. What the sidecar does about it is spend as
-little as possible per packet: one `recvmsg` per batch of packets rather than
-per packet, accept verdicts batched into one message per batch, rewritten
-packets replaced in the queue rather than dropped and reinjected through a raw
-socket (which also skips a second trip through netfilter), and no allocation per
-packet on the hot path.
-
-Two counters on `/healthz` say when the box is losing packets rather than
-manipulating them:
+`/healthz` reports, under `verdicts`, the datapath's own counters:
 
 | Counter | Meaning |
 | --- | --- |
-| `verdicts.overruns` | userspace netlink delivery reported ENOBUFS; affected packet count/outcomes are unknown and are not included in accepted/dropped |
-| `verdicts.truncated` | the kernel copied only part of a packet, so it was accepted unmodified rather than manipulated as a fragment |
+| `untracked` | packets on the port of connections with no flow entry |
+| `assigned` | connections given a generation |
+| `no_program` | packets of a generation with no program loaded (should stay zero) |
+| `canary_dropped` | eval-mode canary samples the ring buffer had no room for |
+| `inject_fails` | outputs that failed to emit |
 
-Both should be zero. Queue startup requires the kernel to acknowledge
-`NFQA_CFG_F_FAIL_OPEN`, which accepts new arrivals after a bound kernel queue
-fills; nft `bypass` separately protects the no-listener case. A nonzero
-`overruns` means userspace delivery could not keep up with
-the packet rate on this box; a nonzero `truncated` means the copy length is too
-small for its traffic.
+### The censor signal
 
-### The censor signal comes from nftables counters
+The censor-reachability signal, the inbound SYN-to-data ratio that estimates
+whether a box's IP has been burned, is classified by the inbound dispatcher
+into per-CPU counters: RST, SYN, FIN, data, ack_only, in that precedence, so
+every packet on the port lands in exactly one, plus `undecodable` for TCP
+headers too short or truncated to read past the ports. A packet whose ports
+cannot be read is not counted. "Data" uses the exact payload length. It counts whenever
+the sidecar runs, with or without a strategy, and costs no copy to userspace.
+A non-initial fragment carries no port, so `fragment` counts every inbound
+non-initial IPv4 fragment of a TCP datagram on the interface, whatever its port;
+a first fragment carries the ports and is classified like any other packet.
 
-Steering follows the strategy, so an outbound-only strategy delivers no inbound
-packet to userspace — and the censor-reachability signal, the inbound
-SYN-to-data ratio that estimates whether a box's IP has been burned, is about
-inbound packets. Left there, scoping would have bought throughput by going
-blind.
-
-So the classification happens in the kernel instead. Whenever the sidecar has a
-table, it also installs named counters and a chain that sorts arriving packets
-into them — RST, SYN, FIN, data, ack_only, in that precedence, each rule
-returning so every packet lands in exactly one — and reads the counters once per
-export interval. **No packet is queued for the signal**, and it works the same in
-prod and eval, with or without an inbound tree in the strategy. On by default;
-`--censor-counters=false` falls back to the userspace classifier, which only sees
-what the strategy already steers.
-
-Two things the kernel path cannot count, and reports as zero:
-
-- `undecodable` — a decode failure cannot happen to a packet nobody decodes.
-- `fragment` — a non-initial fragment carries no TCP header to match a port
-  against, so counting them would mean counting every fragment on the box for
-  every port.
-
-And one approximation: nftables cannot subtract one header field from another, so
-"carries a payload" is `meta length > 80` rather than
-`ip length - ihl*4 - dataoffset*4 > 0`. A pure ACK with 32 bytes of options is 72
-bytes, so the threshold is safe; the failure mode is a data segment with fewer
-than ~28 payload bytes counting as `ack_only`, which proxy traffic does not
-produce.
-
-The counters ride along with a table that exists for steering. They never keep
-one alive on their own, so **a box with no strategy reports no censor signal** —
-it also has nothing of ours in the kernel, which is the trade that makes an
-unconfigured sidecar free. A box that should be reporting a burn rate is a box
-that should have a strategy.
-
-### `--observe-inbound` (eval mode only)
-
-With the counters above providing the censor signal, this flag no longer has
-anything to do with it. What it still buys is *packets* in userspace rather than
-counts — which only the eval-mode canary pool wants, since that captures real
-header field values for the GA brain to mutate against. Prod has no canary pool
-at all, so in prod the flag would pay for something nothing reads: it is refused
-outright at startup rather than warned about.
-
-**What it costs, if you are wondering why prod may not have it.** One round trip
-per *inbound* packet, so it tracks the inbound packet rate, not the byte rate —
-which makes it almost free or ruinous depending on which way the box's bulk
-traffic runs, and a prod box does not get to choose which its users generate:
-
-| Workload | without | with | |
-| --- | --- | --- | --- |
-| download-heavy, handshake-only strategy | 105.1 MB/s | 105.0 MB/s | free |
-| download-heavy, strategy tampering every data packet | 36.6 MB/s | 33.3 MB/s | −9% |
-| **upload-heavy, handshake-only strategy** | **79.3 MB/s** | **47.4 MB/s** | **−40%** |
-
-Measured on a 1-vCPU box (route `d711a4df`, vless+REALITY). A download's inbound
-direction is nothing but stretch-ACKs — 18.9k inbound packets across 900 MB, one
-per ~33 outbound data packets — so observing it is free. An upload's inbound
-direction is the bulk stream, and then every packet pays.
-
-An eval box carries no client traffic at all, so turning it on there costs
-nothing worth counting — which is the other half of the argument for the mode
-gate: the box that can afford the signal is the box that produces it for free.
+In eval mode the dispatcher also samples the first 120 bytes of every packet of
+a tracked connection into a ring buffer for the canary pool.

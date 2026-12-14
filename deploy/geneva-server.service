@@ -1,35 +1,42 @@
 [Unit]
-Description=geneva-server NFQUEUE sidecar
+Description=geneva-server Geneva strategies on an eBPF datapath
 After=network.target nss-lookup.target network-online.target
 # Run alongside the proxy it steers. Order after it if they share a host.
 
 [Service]
-# Run as a dedicated non-root account: the sidecar's job needs two network
+# Run as a dedicated non-root account: the sidecar's job needs three
 # capabilities, not filesystem-wide root. Provisioning must create this user
 # (system account, no shell) and grant it read access to /etc/geneva-server.
 # Ambient capabilities are delivered to the non-root user by systemd.
 User=geneva-server
 Group=geneva-server
 
-# The sidecar needs exactly two capabilities and nothing more:
-#   CAP_NET_ADMIN — program nftables, set SO_MARK, toggle NIC offloads
-#   CAP_NET_RAW   — open the raw socket used to reinject outbound packets
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+# The sidecar needs exactly three capabilities and nothing more:
+#   CAP_BPF       — create maps and load programs
+#   CAP_PERFMON   — the verifier admits reads of the kernel's skb only with it
+#   CAP_NET_ADMIN — attach at tcx, toggle NIC offloads, set gso_max_segs and
+#                   the root qdisc
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_NET_ADMIN
 NoNewPrivileges=true
 
-# Filesystem/namespace hardening: none of these interfere with netfilter or the
-# raw socket, which are reached over AF_NETLINK / AF_INET.
+# Filesystem/namespace hardening. bpf(2), rtnetlink and the interface ioctls
+# are unaffected; ProtectKernelTunables makes /sys read-only, so the bpffs
+# directory holding the pinned flow table is made writable explicitly.
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ProtectControlGroups=true
 ProtectKernelTunables=true
-# AF_INET covers both the raw reinjection socket and the OTLP metric export.
+# AF_INET covers the interface ioctls and the OTLP metric export.
 # AF_INET6 is deliberately absent, so OTEL_EXPORTER_OTLP_ENDPOINT must name an
 # IPv4 literal (127.0.0.1:4318, not "localhost", which can resolve to ::1).
 RestrictAddressFamilies=AF_INET AF_NETLINK
 ReadOnlyPaths=/etc/geneva-server
+# The bpffs directory is created root-owned and handed to the service account
+# before start; "+" runs this one command with full privileges.
+ExecStartPre=+/usr/bin/install -d -o geneva-server -g geneva-server -m 0700 /sys/fs/bpf/geneva-server
+ReadWritePaths=/sys/fs/bpf/geneva-server
 StateDirectory=geneva-server
 StateDirectoryMode=0750
 
@@ -46,8 +53,9 @@ ExecStart=/usr/local/bin/geneva-server run $GENEVA_ARGS
 # generations for new connections. Restart reconstructs durable adapter intent
 # from StateDirectory before steering.
 
-# On stop, systemd sends SIGTERM; the sidecar tears down its nftables table on
-# the way out. Give it room to do so before SIGKILL.
+# On stop, systemd sends SIGTERM; the sidecar detaches and restores the NIC
+# offloads, gso_max_segs and qdisc on the way out. Give it room to do so before
+# SIGKILL. The flow table stays pinned for the next start.
 KillSignal=SIGTERM
 TimeoutStopSec=15s
 Restart=on-failure

@@ -10,31 +10,31 @@ permissions:
   contents: read
 jobs:
   build:
-    name: Go ${{ matrix.go }}
+    name: Go
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        go: ["1.25.x", "1.27.x"]
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version: ${{ matrix.go }}
+          go-version-file: go.mod
           cache: true
       - name: Build
         run: go build ./...
       - name: Vet
         run: go vet ./...
-      # The suite runs unprivileged; the nftables lifecycle test self-skips
-      # without root.
+      # The suite runs unprivileged; the BPF tests self-skip without root.
       - name: Run tests
         run: go test -race -coverprofile=profile.cov -covermode=atomic ./...
-      # Run only the root-gated nftables lifecycle test under sudo, so the bulk
-      # of the suite never runs as root.
-      - name: Install nftables
-        run: sudo apt-get update && sudo apt-get install -y nftables
-      - name: Root nftables lifecycle test
-        run: sudo -E env "PATH=$PATH" go test -run TestInstallRemoveLifecycle ./internal/nftables/
+      # Build the BPF test binaries unprivileged and run only them as root:
+      # they load every program into the runner's kernel (6.6+) and compare
+      # its output with the Geneva library.
+      - name: Build BPF tests
+        run: |
+          go test -c -o bin/bpfc.test ./internal/bpfc
+          go test -c -o bin/bpfdp.test ./internal/bpfdp
+      - name: BPF tests
+        run: |
+          sudo GENEVA_BPF_INTEGRATION=1 bin/bpfc.test
+          sudo GENEVA_BPF_INTEGRATION=1 bin/bpfdp.test

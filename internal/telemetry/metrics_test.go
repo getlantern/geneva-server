@@ -15,6 +15,17 @@ import (
 	"github.com/getlantern/geneva-server/internal/engine"
 )
 
+// snapshotSource is a fixed engine snapshot.
+type snapshotSource struct{ snap engine.Snapshot }
+
+func (s *snapshotSource) Snapshot() engine.Snapshot { return s.snap }
+
+func zeroCensor() censor.Source {
+	return censor.NewKernelSource(func() ([]uint64, error) {
+		return nil, nil
+	})
+}
+
 // collect registers the instruments against a manual reader and returns one
 // collection, so the assertions below read what an export would carry.
 func collect(t *testing.T, p Providers) metricdata.ResourceMetrics {
@@ -78,29 +89,17 @@ func TestRegisterRequiresEngine(t *testing.T) {
 	if err := Register(Providers{Mode: "prod"}); err == nil {
 		t.Fatal("Register accepted a nil engine")
 	}
-	var typedNil *engine.Engine
+	var typedNil *snapshotSource
 	if err := Register(Providers{Mode: "prod", Engine: typedNil}); err == nil {
 		t.Fatal("Register accepted a typed-nil engine")
 	}
 }
 
 func TestRegisterExportsEngineAndVerdicts(t *testing.T) {
-	eng, err := engine.New(`[TCP:flags:PA]-duplicate-| \/`)
-	if err != nil {
-		t.Fatalf("engine: %v", err)
-	}
-	// One in-place swap, so the swap counter is exercised rather than merely
-	// present.
-	if err := eng.SetStrategy(`[TCP:flags:R]-drop-| \/`); err != nil {
-		t.Fatalf("SetStrategy: %v", err)
-	}
-	eng.Stats.PacketsIn.Add(10)
-	eng.Stats.PacketsOut.Add(12)
-	eng.Stats.BytesIn.Add(1000)
-	eng.Stats.BytesOut.Add(1200)
-	eng.Stats.Expanded.Add(2)
-	eng.Stats.Unchanged.Add(8)
-	eng.Stats.Errors.Add(1)
+	eng := &snapshotSource{snap: engine.Snapshot{
+		PacketsIn: 10, PacketsOut: 12, BytesIn: 1000, BytesOut: 1200,
+		Expanded: 2, Unchanged: 8, Errors: 1, Swaps: 1, PacketOverhead: 0.2, ByteOverhead: 0.2,
+	}}
 
 	rm := collect(t, Providers{
 		Mode:    "eval",
@@ -154,14 +153,8 @@ func TestRegisterExportsEngineAndVerdicts(t *testing.T) {
 // mode is always present, market is present only when known, and no label
 // carries the strategy DNA.
 func TestMarketAndModeLabels(t *testing.T) {
-	eng, err := engine.New("")
-	if err != nil {
-		t.Fatalf("engine: %v", err)
-	}
+	eng := &snapshotSource{}
 	dna := `[TCP:flags:R]-drop-| \/`
-	if err := eng.SetStrategy(dna); err != nil {
-		t.Fatalf("SetStrategy: %v", err)
-	}
 
 	for _, tc := range []struct {
 		market     string
@@ -206,12 +199,7 @@ func TestMarketAndModeLabels(t *testing.T) {
 }
 
 func TestCensorMetricIsExported(t *testing.T) {
-	eng, err := engine.New("")
-	if err != nil {
-		t.Fatalf("engine: %v", err)
-	}
-	obs := censor.New()
-	rm := collect(t, Providers{Mode: "eval", Market: "IR", Engine: eng, Censor: obs})
+	rm := collect(t, Providers{Mode: "eval", Market: "IR", Engine: &snapshotSource{}, Censor: zeroCensor()})
 
 	byEvent := sums(t, rm, semconv.GenevaTCPEventKey)[semconv.GenevaMetricInboundTCP]
 	if byEvent == nil {
@@ -227,11 +215,7 @@ func TestCensorMetricIsExported(t *testing.T) {
 }
 
 func TestCensorMetricAbsentWithoutObserver(t *testing.T) {
-	eng, err := engine.New("")
-	if err != nil {
-		t.Fatalf("engine: %v", err)
-	}
-	rm := collect(t, Providers{Mode: "prod", Engine: eng})
+	rm := collect(t, Providers{Mode: "prod", Engine: &snapshotSource{}})
 	if got := sums(t, rm, semconv.GenevaTCPEventKey)[semconv.GenevaMetricInboundTCP]; len(got) != 0 {
 		t.Fatalf("%s exported without an observer: %v", semconv.GenevaMetricInboundTCP, got)
 	}

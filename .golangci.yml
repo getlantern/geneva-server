@@ -12,7 +12,7 @@ linters:
         - G404
         # G304: strategy DNA is read from an operator-supplied path by design.
         - G304
-        # G204: nft/ethtool are invoked with controlled, non-user arguments.
+        # G204: ethtool is invoked with controlled, non-user arguments.
         - G204
 
 formatters:

@@ -18,16 +18,14 @@ import (
 // meterName scopes the instruments to this package.
 const meterName = "github.com/getlantern/geneva-server"
 
-// Verdicts mirrors the NFQUEUE runtime's counters. The runtime itself is
-// Linux-only, so it is copied into a portable struct here rather than imported:
-// that keeps this package (and its tests) building on any platform.
+// Verdicts are the datapath's per-packet results: what it did with each
+// packet a generation processed, and how emitting extra packets went.
 type Verdicts struct {
-	Accepted    uint64
-	Dropped     uint64
-	Modified    uint64
-	Reinjected  uint64
-	InjectFails uint64
-	Overruns    uint64
+	Accepted    uint64 `json:"accepted"`
+	Dropped     uint64 `json:"dropped"`
+	Modified    uint64 `json:"modified"`
+	Reinjected  uint64 `json:"reinjected"`
+	InjectFails uint64 `json:"inject_fails"`
 }
 
 // Providers supplies the live objects the instruments read on each collection.
@@ -40,12 +38,10 @@ type Providers struct {
 	Market string
 	// Engine is required.
 	Engine interface{ Snapshot() engine.Snapshot }
-	// Censor is where the inbound TCP counts come from — the kernel's
-	// classification counters on a box that has them, the userspace classifier
-	// otherwise. Nil disables the censor metric.
+	// Censor supplies the inbound TCP counts. Nil disables the censor metric.
 	Censor censor.Source
-	// Verdicts reads the runtime's counters. Nil disables the verdict metrics
-	// (the runtime is not up yet, or this is a non-Linux build).
+	// Verdicts reads the datapath's counters. Nil disables the verdict
+	// metrics.
 	Verdicts func() Verdicts
 	// Started is the process start time, reported as geneva.uptime.
 	Started time.Time
@@ -55,10 +51,8 @@ type Providers struct {
 // meter provider and wires them to a single batch callback, so every metric in
 // one export interval is read from the same instant.
 //
-// The instruments are observable rather than synchronous on purpose: the
-// counters already exist as atomics updated on the packet path, and calling
-// into the OTel SDK per packet would put an allocation and a lock on the
-// proxy's latency budget at line rate. Observation happens once per export.
+// The instruments are observable: the counters live in BPF maps updated on
+// the packet path and are read once per export.
 func Register(p Providers) error {
 	if p.Engine == nil || (reflect.ValueOf(p.Engine).Kind() == reflect.Pointer && reflect.ValueOf(p.Engine).IsNil()) {
 		return fmt.Errorf("telemetry: Engine is required")
@@ -107,7 +101,7 @@ func Register(p Providers) error {
 
 	packetsIn, err := meter.Int64ObservableCounter(semconv.GenevaMetricPacketsIn,
 		metric.WithUnit("{packet}"),
-		metric.WithDescription("packets delivered to the engine by NFQUEUE"))
+		metric.WithDescription("packets a generation processed"))
 	if err != nil {
 		return err
 	}
@@ -119,7 +113,7 @@ func Register(p Providers) error {
 	}
 	bytesIn, err := meter.Int64ObservableCounter(semconv.GenevaMetricBytesIn,
 		metric.WithUnit("By"),
-		metric.WithDescription("bytes delivered to the engine"))
+		metric.WithDescription("bytes a generation processed"))
 	if err != nil {
 		return err
 	}
@@ -136,7 +130,7 @@ func Register(p Providers) error {
 		return err
 	}
 	errorCounter, err := meter.Int64ObservableCounter(semconv.GenevaMetricErrors,
-		metric.WithDescription("packets the engine failed to decode or apply a strategy to"))
+		metric.WithDescription("packets passed unprocessed after a datapath failure, and outputs it failed to emit"))
 	if err != nil {
 		return err
 	}
@@ -153,7 +147,7 @@ func Register(p Providers) error {
 		return err
 	}
 	swaps, err := meter.Int64ObservableCounter(semconv.GenevaMetricStrategySwaps,
-		metric.WithDescription("strategies installed in place after the initial load"))
+		metric.WithDescription("activations that replaced an active generation"))
 	if err != nil {
 		return err
 	}
@@ -165,19 +159,13 @@ func Register(p Providers) error {
 	}
 	verdictCounter, err := meter.Int64ObservableCounter(semconv.GenevaMetricVerdicts,
 		metric.WithUnit("{packet}"),
-		metric.WithDescription("NFQUEUE verdicts issued"))
+		metric.WithDescription("datapath results for processed packets"))
 	if err != nil {
 		return err
 	}
 	reinjections, err := meter.Int64ObservableCounter(semconv.GenevaMetricReinjections,
 		metric.WithUnit("{packet}"),
-		metric.WithDescription("raw-socket reinjection results"))
-	if err != nil {
-		return err
-	}
-	deliveryOverruns, err := meter.Int64ObservableCounter("geneva.runtime.delivery_overruns",
-		metric.WithUnit("{event}"),
-		metric.WithDescription("NFQUEUE userspace-delivery ENOBUFS events; packet outcomes are unknown"))
+		metric.WithDescription("results of emitting a strategy's extra packets"))
 	if err != nil {
 		return err
 	}
@@ -190,7 +178,7 @@ func Register(p Providers) error {
 
 	instruments := []metric.Observable{
 		packetsIn, packetsOut, bytesIn, bytesOut, outcomeCounter, errorCounter,
-		packetOverhead, byteOverhead, swaps, uptime, verdictCounter, reinjections, deliveryOverruns,
+		packetOverhead, byteOverhead, swaps, uptime, verdictCounter, reinjections,
 		inboundTCP,
 	}
 
@@ -221,7 +209,6 @@ func Register(p Providers) error {
 			}
 			o.ObserveInt64(reinjections, int64(v.Reinjected), reinjectOK)
 			o.ObserveInt64(reinjections, int64(v.InjectFails), reinjectFailed)
-			o.ObserveInt64(deliveryOverruns, int64(v.Overruns), baseSet)
 		}
 
 		if p.Censor != nil {

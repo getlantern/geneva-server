@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
-# Root-gated kernel release test for connection generations, exact mark
-# restoration/reinjection routing, queue ownership and overload fail-open.
+# Root-gated kernel release test for the eBPF datapath: per-connection
+# generation pinning across activation, crash restart, rollback, drain and GC;
+# EDT sleep through an owned fq qdisc; single ownership of the bpffs
+# directory; and fail-open when the process is paused or killed.
+#
+# Which generation a connection runs on is read from the adapter status:
+# each serving generation reports the packets it processed, and a held
+# connection streams a segment every 100ms.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -8,13 +14,14 @@ COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.kernel.yml)
 
 cleanup() {
   "${COMPOSE[@]}" unpause sidecar >/dev/null 2>&1 || true
-  "${COMPOSE[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+  "${COMPOSE[@]}" --profile tools down -v --remove-orphans >/dev/null 2>&1 || true
 }
 failure_diagnostics() {
   local rc=$?
   echo "kernel-gate: FAILED line $1: $2 (exit $rc)" >&2
   "${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/healthz >&2 || true
-  "${COMPOSE[@]}" exec -T probe nft list table inet geneva_server >&2 || true
+  "${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/v1/adapter/status >&2 || true
+  "${COMPOSE[@]}" exec -T probe bpftool net show dev eth0 >&2 || true
   "${COMPOSE[@]}" logs --tail=100 sidecar >&2 || true
   return "$rc"
 }
@@ -29,6 +36,17 @@ api() {
 
 status() {
   "${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/v1/adapter/status
+}
+
+wait_control() {
+  for _ in $(seq 1 60); do
+    if "${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/v1/adapter/status >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo 'control surface did not come up' >&2
+  return 1
 }
 
 artifact() {
@@ -55,215 +73,198 @@ activate() {
   api /v1/adapter/activate-for-new-connections "$1" >/dev/null
 }
 
-generation_count() {
-  local generation=$1 mark decimal
-  mark=$((0x67000000 + (generation << 12)))
-  printf -v decimal '%u' "$mark"
-  "${COMPOSE[@]}" exec -T probe conntrack -L -p tcp --dport 8080 -o extended 2>/dev/null | \
-    grep -Ec "mark=(${decimal}|0x$(printf '%08x' "$mark"))" || true
+# processed <identity> prints the packets the identity's generation processed
+# in its current lineage, or 0 when it is not serving.
+processed() {
+  status | jq --argjson id "$1" '[.activity[]? | select(.identity == $id) | .packets_in] | add // 0'
 }
 
-wait_count() {
-  local generation=$1 comparison=$2 deadline=$((SECONDS + 15)) value=0
-  while (( SECONDS < deadline )); do
-    value=$(generation_count "$generation")
-    if [[ "$comparison" == positive && "$value" -gt 0 ]] || [[ "$comparison" == zero && "$value" -eq 0 ]]; then
-      printf '%s' "$value"
-      return 0
-    fi
+# grows <identity> succeeds when the generation processes packets within 3s.
+grows() {
+  local before after
+  before=$(processed "$1")
+  for _ in $(seq 1 15); do
     sleep 0.2
+    after=$(processed "$1")
+    [[ "$after" -gt "$before" ]] && return 0
   done
-  echo "generation $generation count did not become $comparison (last=$value)" >&2
+  echo "generation $1 processed nothing in 3s (at $before)" >&2
   return 1
 }
 
-mark_observer_packets() {
-  local mark=$1
-  "${COMPOSE[@]}" exec -T probe nft list chain inet geneva_mark_probe observe | \
-    awk -v mark="$mark" '$0 ~ "meta mark " mark { for (i = 1; i <= NF; i++) if ($i == "packets") { print $(i + 1); exit } }'
+# hold <port> <seconds> opens a connection from the given client port that
+# the server streams a segment on every 100ms.
+hold() {
+  "${COMPOSE[@]}" exec -d tester sh -c \
+    "echo \$\$ >/tmp/hold-$1.pid; exec curl --local-port $1 -fsS --no-buffer 'http://server:8080/hold?duration=$2s' >/tmp/hold-$1.out"
+  sleep 0.5
+}
+
+release() {
+  "${COMPOSE[@]}" exec -T tester sh -c "kill \"\$(cat /tmp/hold-$1.pid)\" 2>/dev/null || true"
+}
+
+alive() {
+  "${COMPOSE[@]}" exec -T tester sh -c "kill -0 \"\$(cat /tmp/hold-$1.pid)\""
+}
+
+# drain_complete <identity> drains the generation, failing unless its last
+# connection ends within 10s.
+drain_complete() {
+  for _ in $(seq 1 50); do
+    [[ "$(api /v1/adapter/drain "$1" | jq '.complete')" == true ]] && return 0
+    sleep 0.2
+  done
+  echo "generation $1 did not drain" >&2
+  return 1
+}
+
+tcx_programs() {
+  "${COMPOSE[@]}" exec -T probe bpftool -j net show dev eth0 | jq '[.[0].tc[]? | select(.kind | startswith("tcx"))] | length'
+}
+
+dispatch() {
+  "${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/healthz | jq ".verdicts.$1"
 }
 
 echo 'kernel-gate: clean prior state, build, and start inactive'
-"${COMPOSE[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+"${COMPOSE[@]}" --profile tools down -v --remove-orphans >/dev/null 2>&1 || true
 "${COMPOSE[@]}" up -d --build server sidecar
 "${COMPOSE[@]}" --profile tools up -d --build tester probe
-for _ in $(seq 1 60); do
-  if descriptor=$("${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/v1/adapter/descriptor 2>/dev/null); then
-    break
-  fi
-  sleep 0.5
-done
-runtime_version=$(jq -r .runtime_version <<<"$descriptor")
+wait_control
+runtime_version=$("${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/v1/adapter/descriptor | jq -r .runtime_version)
 [[ -n "$runtime_version" ]]
 [[ "$(status | jq '.active == null')" == true ]]
+[[ "$(tcx_programs)" -eq 2 ]]
 
 echo 'kernel-gate: keep RX checksum verification enabled'
 # Drivers such as virtio report rx-checksumming as fixed; -K fails there even
 # though the feature is already on, so only switch it when it is off.
 "${COMPOSE[@]}" exec -T probe sh -c 'ethtool -k eth0 | grep -q "^rx-checksumming: on" || ethtool -K eth0 rx on'
-"${COMPOSE[@]}" exec -T probe ethtool -k eth0 | grep '^rx-checksumming: on'
+gso_before=$("${COMPOSE[@]}" exec -T probe ethtool -k eth0 | awk '/^generic-segmentation-offload:/ {print $2}')
 
-echo 'kernel-gate: open established and half-open flows before activation'
-"${COMPOSE[@]}" exec -d tester sh -c \
-  'echo $$ >/tmp/preactivation.pid; exec curl --local-port 39000 -fsS --no-buffer "http://server:8080/hold?duration=55s" >/tmp/preactivation.out'
-sleep 1
-
-tester_ip=$("${COMPOSE[@]}" exec -T probe getent ahostsv4 tester | awk 'NR==1 {print $1}')
-"${COMPOSE[@]}" exec -T probe sh -c "nft add table inet geneva_halfopen; nft 'add chain inet geneva_halfopen output { type filter hook output priority -200; policy accept; }'; nft add rule inet geneva_halfopen output ip daddr $tester_ip tcp sport 8080 tcp dport 39001 tcp flags \& '(syn|ack)' == '(syn|ack)' drop"
-"${COMPOSE[@]}" exec -d tester sh -c \
-  'echo $$ >/tmp/halfopen.pid; exec curl --local-port 39001 -fsS --no-buffer "http://server:8080/hold?duration=50s" >/tmp/halfopen.out'
-sleep 1
-halfopen_before=$("${COMPOSE[@]}" exec -T probe conntrack -L -p tcp --dport 8080 -o extended 2>/dev/null | grep 'sport=39001')
-printf '%s\n' "$halfopen_before" | grep -q 'SYN_SENT'
-printf '%s\n' "$halfopen_before" | grep -q '\[UNREPLIED\]'
-
-# Generation 1 has an unexpressible payload scope, so it queues every inbound
-# packet, plus an unchanged outbound ACK path. That widens across the pre-existing
-# flow, proves inbound modification, and exercises unchanged outbound verdicts.
-dna1='[TCP:flags:A*]-send-| \/ [TCP:flags:S]-tamper{IP:ttl:replace:62}-|[TCP:load:GENEVA_NEVER]-send-|'
-dna2='[TCP:flags:A*]-duplicate-| \/ [TCP:flags:S]-tamper{IP:ttl:replace:62}-|[TCP:load:GENEVA_NEVER]-send-|'
+# Generation 1 acts on both directions: it rewrites the TTL of outbound data
+# and of inbound SYNs. Generation 2 duplicates every outbound data segment.
+dna1='[TCP:flags:PA]-tamper{IP:ttl:replace:63}-| \/ [TCP:flags:S]-tamper{IP:ttl:replace:62}-|'
+dna2='[TCP:flags:PA]-duplicate-| \/'
 one=$(artifact kernel-r1 "$dna1")
 two=$(artifact kernel-r2 "$dna2")
 identity_one=$(identity "$one")
 identity_two=$(identity "$two")
 
+echo 'kernel-gate: a connection opened before activation is never processed'
+hold 39000 55
 prepare "$one"
-# Simulate the exact crash point after durable active intent but before its
-# neutral boundary. The stopped container's private state is edited to the
-# post-persist phase; restart must neutralize the already-existing conntracks
-# before it restores generation-1 assignment.
-sidecar_id=$("${COMPOSE[@]}" ps -q sidecar)
-crash_state=$(mktemp)
-docker cp "$sidecar_id:/tmp/kernel-adapter-state.json" "$crash_state"
-jq '.active_new_generation=1 | .generations[0].phase="active"' "$crash_state" >"${crash_state}.new"
-mv "${crash_state}.new" "$crash_state"
-docker cp "$crash_state" "$sidecar_id:/tmp/kernel-adapter-state.json"
-"${COMPOSE[@]}" exec -T sidecar chown 65534:65534 /tmp/kernel-adapter-state.json
-"${COMPOSE[@]}" exec -T sidecar chmod 0600 /tmp/kernel-adapter-state.json
-docker kill --signal KILL "$sidecar_id" >/dev/null
-"${COMPOSE[@]}" start sidecar >/dev/null
-for _ in $(seq 1 60); do
-  if "${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/v1/adapter/status >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.5
-done
+activate "$one"
 [[ "$(status | jq --argjson want "$identity_one" '.active == $want')" == true ]]
-halfopen_after_flip=$("${COMPOSE[@]}" exec -T probe conntrack -L -p tcp --dport 8080 -o extended 2>/dev/null | grep 'sport=39001')
-printf '%s\n' "$halfopen_after_flip" | grep -q 'SYN_SENT'
-printf '%s\n' "$halfopen_after_flip" | grep -q '\[UNREPLIED\]'
-printf '%s\n' "$halfopen_after_flip" | grep -Eq 'mark=(1728053248|0x67000000)'
-"${COMPOSE[@]}" exec -T tester sh -c 'kill -0 "$(cat /tmp/halfopen.pid)"'
-"${COMPOSE[@]}" exec -T probe nft delete table inet geneva_halfopen
-for _ in $(seq 1 50); do
-  if "${COMPOSE[@]}" exec -T probe conntrack -L -p tcp --dport 8080 -o extended 2>/dev/null | \
-    grep 'sport=39001' | grep -Eq 'mark=(1728053248|0x67000000)'; then
-    break
-  fi
-  sleep 0.2
-done
-"${COMPOSE[@]}" exec -T probe conntrack -L -p tcp --dport 8080 -o extended 2>/dev/null | \
-  grep 'sport=39001' | grep -Eq 'mark=(1728053248|0x67000000)'
-"${COMPOSE[@]}" exec -T probe conntrack -L -p tcp --dport 8080 -o extended 2>/dev/null | \
-  grep 'sport=39000' | grep -Eq 'mark=(1728053248|0x67000000)'
-"${COMPOSE[@]}" exec -T tester sh -c 'kill -0 "$(cat /tmp/halfopen.pid)"'
+untracked_before=$(dispatch untracked)
+idle_before=$(processed "$identity_one")
+sleep 1.5
+[[ "$(processed "$identity_one")" -eq "$idle_before" ]]
+[[ "$(dispatch untracked)" -gt "$untracked_before" ]]
+alive 39000
 
-flows=$("${COMPOSE[@]}" exec -T probe conntrack -L -p tcp --dport 8080 -o extended 2>/dev/null || true)
-printf '%s\n' "$flows"
-"${COMPOSE[@]}" exec -T tester sh -c 'kill -0 "$(cat /tmp/preactivation.pid)"'
-
-echo 'kernel-gate: execute a real inbound strategy and hold generation 1'
+echo 'kernel-gate: the inbound tree rewrites the client SYN'
+# A connection that carries no data: the only packet generation 1 matches
+# is its inbound SYN, so tampered grows by exactly one. The held connection
+# predates activation and is never processed.
 tampered_before=$("${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/healthz | jq '.engine.tampered')
-"${COMPOSE[@]}" exec -d tester sh -c \
-  'echo $$ >/tmp/generation1.pid; exec curl --local-port 39002 -fsS --no-buffer "http://server:8080/hold?duration=50s" >/tmp/generation1.out'
-[[ "$(wait_count 1 positive)" -gt 0 ]]
-for _ in $(seq 1 30); do
-  tampered_after=$("${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/healthz | jq '.engine.tampered')
-  [[ "$tampered_after" -gt "$tampered_before" ]] && break
-  sleep 0.2
-done
-[[ "$tampered_after" -gt "$tampered_before" ]]
-"${COMPOSE[@]}" exec -T probe nft list table inet geneva_server | grep -qE 'tcp dport 8080 .*queue .*101'
-flows=$("${COMPOSE[@]}" exec -T probe conntrack -L -p tcp --dport 8080 -o extended 2>/dev/null || true)
-printf '%s\n' "$flows" | grep 'sport=39002' | grep -Eq 'mark=(1728057344|0x67001000)'
+"${COMPOSE[@]}" exec -T tester bash -c 'exec 3<>/dev/tcp/server/8080; exec 3>&-'
+sleep 0.5
+[[ "$("${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/healthz | jq '.engine.tampered')" -eq $((tampered_before + 1)) ]]
 
-echo 'kernel-gate: install exact-fwmark policy routes and later-hook observer'
-gateway=$("${COMPOSE[@]}" exec -T probe sh -c "ip route show default | awk 'NR==1 {print \$3}'")
-"${COMPOSE[@]}" exec -T probe ip route add table 100 default via "$gateway" dev eth0
-"${COMPOSE[@]}" exec -T probe ip route add table 101 default via "$gateway" dev eth0
-"${COMPOSE[@]}" exec -T probe ip rule add priority 100 fwmark 0x438/0xffffffff lookup 100
-"${COMPOSE[@]}" exec -T probe ip rule add priority 101 fwmark 0x440/0xffffffff lookup 101
-"${COMPOSE[@]}" exec -T probe sh -c 'nft add table inet geneva_mark_probe; nft "add chain inet geneva_mark_probe observe { type route hook output priority -148; policy accept; }"; nft add rule inet geneva_mark_probe observe meta mark 0x438 counter; nft add rule inet geneva_mark_probe observe meta mark 0x440 counter'
-"${COMPOSE[@]}" exec -T probe ip route get "$tester_ip" mark 0x438 | grep -q 'table 100'
-"${COMPOSE[@]}" exec -T probe ip route get "$tester_ip" mark 0x440 | grep -q 'table 101'
+echo 'kernel-gate: a new connection is pinned to generation 1'
+tampered_before=$("${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/healthz | jq '.engine.tampered')
+hold 39002 50
+grows "$identity_one"
+[[ "$("${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/healthz | jq '.engine.tampered')" -gt "$tampered_before" ]]
 
-"${COMPOSE[@]}" exec -T tester curl -fsS 'http://server:8080/?mark=0x438' >/dev/null
-"${COMPOSE[@]}" exec -T probe nft list chain inet geneva_mark_probe observe | \
-  grep 'meta mark 0x00000438' | grep -Eq 'packets [1-9]'
+echo 'kernel-gate: a crash keeps the flow table; restart resumes generation 1 on the held flow'
+lineage_before=$(status | jq -r --argjson id "$identity_one" '.activity[] | select(.identity == $id) | .lineage')
+sidecar_id=$("${COMPOSE[@]}" ps -q sidecar)
+docker kill --signal KILL "$sidecar_id" >/dev/null
+# The tcx links die with the process, so traffic passes untouched meanwhile.
+[[ "$(tcx_programs)" -eq 0 ]]
+"${COMPOSE[@]}" exec -T tester curl -fsS http://server:8080/healthz >/dev/null
+alive 39002
+"${COMPOSE[@]}" start sidecar >/dev/null
+wait_control
+[[ "$(status | jq --argjson want "$identity_one" '.active == $want')" == true ]]
+[[ "$(status | jq -r --argjson id "$identity_one" '.activity[] | select(.identity == $id) | .lineage')" != "$lineage_before" ]]
+grows "$identity_one"
+alive 39002
 
 echo 'kernel-gate: activate generation 2 while generation 1 remains open'
 prepare "$two"
 activate "$two"
 [[ "$(status | jq --argjson want "$identity_two" '.active == $want')" == true ]]
-"${COMPOSE[@]}" exec -d tester sh -c \
-  'echo $$ >/tmp/generation2.pid; exec curl --local-port 39003 -fsS --no-buffer "http://server:8080/hold?duration=45s" >/tmp/generation2.out'
-[[ "$(wait_count 1 positive)" -gt 0 ]]
-[[ "$(wait_count 2 positive)" -gt 0 ]]
+hold 39003 45
+grows "$identity_one"
+grows "$identity_two"
+[[ "$(status | jq --argjson id "$identity_one" '[.draining[]? | select(.identity == $id) | .remaining_connections] | add // 0')" -ge 1 ]]
 
-health_before=$("${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/healthz)
-before=$(printf '%s' "$health_before" | jq '.engine.packets_in')
-reinjected_before=$(printf '%s' "$health_before" | jq '.verdicts.reinjected')
-mark_440_before=$(mark_observer_packets '0x00000440')
-"${COMPOSE[@]}" exec -T tester curl -fsS 'http://server:8080/?mark=0x440' >/dev/null
-health=$("${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/healthz)
-after=$(printf '%s' "$health" | jq '.engine.packets_in')
-reinjected_after=$(printf '%s' "$health" | jq '.verdicts.reinjected')
-mark_440_after=$(mark_observer_packets '0x00000440')
-[[ "$reinjected_after" -gt "$reinjected_before" ]]
-[[ "$((after - before))" -lt 10000 ]]
-[[ "$mark_440_after" -gt "$mark_440_before" ]]
-
-echo 'kernel-gate: verify payload integrity with RX verification still enabled'
+echo 'kernel-gate: payload integrity through generation 2'
 "${COMPOSE[@]}" exec -T probe ethtool -k eth0 | grep '^rx-checksumming: on'
-"${COMPOSE[@]}" exec -T tester sh -c '/usr/local/bin/echo -emit -size 1048576 > /tmp/want-rx && curl --max-time 15 -fsS http://server:8080/ -o /tmp/got-rx && cmp /tmp/want-rx /tmp/got-rx'
+"${COMPOSE[@]}" exec -T tester sh -c '/usr/local/bin/echo -emit -size 1048576 > /tmp/want && curl --max-time 15 -fsS http://server:8080/ -o /tmp/got && cmp /tmp/want /tmp/got'
+[[ "$(dispatch reinjected)" -gt 0 ]]
+[[ "$(dispatch inject_fails)" -eq 0 ]]
 
-echo 'kernel-gate: rollback keeps both flows, then bounded drain and keep-set GC'
+echo 'kernel-gate: rollback keeps both flows, then drain and keep-set GC'
 api /v1/adapter/rollback "$one" >/dev/null
 [[ "$(status | jq --argjson want "$identity_one" '.active == $want')" == true ]]
-[[ "$(wait_count 1 positive)" -gt 0 ]]
-[[ "$(wait_count 2 positive)" -gt 0 ]]
+grows "$identity_one"
+grows "$identity_two"
 drain=$(api /v1/adapter/drain "$identity_two")
-[[ "$(printf '%s' "$drain" | jq '.remaining_connections')" -gt 0 ]]
-"${COMPOSE[@]}" exec -T tester sh -c 'kill "$(cat /tmp/generation2.pid)"; wait "$(cat /tmp/generation2.pid)" 2>/dev/null || true'
-"${COMPOSE[@]}" exec -T probe conntrack -D --mark 0x67002000/0xfffff000 >/dev/null
-[[ "$(wait_count 2 zero)" -eq 0 ]]
-drain=$(api /v1/adapter/drain "$identity_two")
-[[ "$(printf '%s' "$drain" | jq '.complete')" == true ]]
+[[ "$(jq '.remaining_connections' <<<"$drain")" -gt 0 ]]
+release 39003
+drain_complete "$identity_two"
 api /v1/adapter/garbage-collect "$(jq -cn --argjson one "$identity_one" '{keep:[$one]}')" >/dev/null
-[[ "$(status | jq --argjson gone "$identity_two" '[.prepared[] | select(. == $gone)] | length')" -eq 0 ]]
-[[ "$(wait_count 1 positive)" -gt 0 ]]
+[[ "$(status | jq --argjson gone "$identity_two" '[.prepared[]? | select(. == $gone)] | length')" -eq 0 ]]
+grows "$identity_one"
 
-echo 'kernel-gate: a verified second process cannot acquire live queues'
-collision_packets_before=$("${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/healthz | jq '.engine.packets_in')
-collision_log=$(mktemp)
+echo 'kernel-gate: a sleeping generation installs fq and delays its segments'
+dna3='[TCP:flags:SA]-sleep{0.3}-| \/'
+three=$(artifact kernel-r3 "$dna3")
+identity_three=$(identity "$three")
+[[ "$("${COMPOSE[@]}" exec -T probe tc -j qdisc show dev eth0 | jq -r '[.[] | select(.root == true) | .kind] | first')" != fq ]]
+prepare "$three"
+activate "$three"
+[[ "$("${COMPOSE[@]}" exec -T probe tc -j qdisc show dev eth0 | jq -r '[.[] | select(.root == true) | .kind] | first')" == fq ]]
+connect=$("${COMPOSE[@]}" exec -T tester curl -fsS -o /dev/null -w '%{time_connect}' http://server:8080/healthz)
+awk -v c="$connect" 'BEGIN { exit !(c >= 0.3) }'
+api /v1/adapter/deactivate-for-new-connections "$identity_three" >/dev/null
+drain_complete "$identity_three"
+api /v1/adapter/garbage-collect "$(jq -cn --argjson one "$identity_one" '{keep:[$one]}')" >/dev/null
+# fq outlives the generation by the longest delay, so packets it still holds
+# can leave; the periodic sweep after that removes it.
+fq_gone=0
+for _ in $(seq 60); do
+  root=$("${COMPOSE[@]}" exec -T probe tc -j qdisc show dev eth0 | jq -r '[.[] | select(.root == true) | .kind] | first')
+  echo "kernel-gate: $(date +%T) root qdisc $root"
+  if [[ "$root" != fq ]]; then
+    fq_gone=1
+    break
+  fi
+  sleep 1
+done
+[[ $fq_gone -eq 1 ]]
+activate "$one"
+
+echo 'kernel-gate: a second process cannot take the bpffs directory'
+collision_log=$(mktemp -p "$PWD" collision.XXXXXX)
 if "${COMPOSE[@]}" exec -T sidecar /usr/local/bin/geneva-server run \
     --mode=prod --port=8080 --iface=eth0 --control-addr=127.0.0.1:8093 \
-    --adapter-state-file=/tmp/collision-state.json --reinject-bypass-uid=65534 \
-    >"$collision_log" 2>&1; then
-  echo 'second sidecar unexpectedly acquired NFQUEUE ownership' >&2
+    --bpffs-dir=/run/geneva-bpf/geneva-server \
+    --adapter-state-file=/tmp/collision-state.json >"$collision_log" 2>&1; then
+  echo 'second sidecar unexpectedly started' >&2
   exit 1
 fi
-grep -q 'engine registry ready' "$collision_log"
-grep -Eq 'open (out|in)-queue (100|101): .*bind queue' "$collision_log"
-"${COMPOSE[@]}" exec -T tester curl -fsS http://server:8080/healthz >/dev/null
-for _ in $(seq 1 30); do
-  collision_packets_after=$("${COMPOSE[@]}" exec -T tester curl -fsS http://server:8092/healthz | jq '.engine.packets_in')
-  [[ "$collision_packets_after" -gt "$collision_packets_before" ]] && break
-  sleep 0.2
-done
-[[ "$collision_packets_after" -gt "$collision_packets_before" ]]
+grep -q 'in use by another geneva-server' "$collision_log"
+rm -f "$collision_log"
+[[ "$(tcx_programs)" -eq 2 ]]
+grows "$identity_one"
 
-echo 'kernel-gate: bound queue overload is fail-open at max length 1'
+echo 'kernel-gate: a paused process does not stall the datapath'
 "${COMPOSE[@]}" pause sidecar >/dev/null
 successes=$("${COMPOSE[@]}" exec -T tester sh -c '
   n=0; pids=""
@@ -272,15 +273,14 @@ successes=$("${COMPOSE[@]}" exec -T tester sh -c '
   done
   for p in $pids; do if wait "$p"; then n=$((n+1)); fi; done
   echo "$n"')
-[[ "$successes" -gt 0 ]]
+[[ "$successes" -eq 8 ]]
 "${COMPOSE[@]}" unpause sidecar >/dev/null
 
-echo 'kernel-gate: teardown removes steering before releasing queue ownership'
+echo 'kernel-gate: teardown detaches and restores the host'
 "${COMPOSE[@]}" stop -t 15 sidecar >/dev/null
-if "${COMPOSE[@]}" exec -T probe nft list table inet geneva_server >/dev/null 2>&1; then
-  echo 'Geneva nftables table survived sidecar teardown' >&2
-  exit 1
-fi
-
+[[ "$(tcx_programs)" -eq 0 ]]
 "${COMPOSE[@]}" exec -T probe ethtool -k eth0 | grep '^rx-checksumming: on'
+[[ "$("${COMPOSE[@]}" exec -T probe ethtool -k eth0 | awk '/^generic-segmentation-offload:/ {print $2}')" == "$gso_before" ]]
+"${COMPOSE[@]}" exec -T probe test -e /run/geneva-bpf/geneva-server/geneva_flows
+"${COMPOSE[@]}" exec -T tester curl -fsS http://server:8080/healthz >/dev/null
 echo 'kernel-gate: PASS'

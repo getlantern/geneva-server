@@ -1,5 +1,3 @@
-//go:build linux
-
 package e2e
 
 import (
@@ -16,7 +14,7 @@ func TestKernelGenerationLifecycle(t *testing.T) {
 		t.Skip("set GENEVA_KERNEL_INTEGRATION=1 and run as root before release")
 	}
 	if os.Geteuid() != 0 {
-		t.Skip("requires root for network namespaces, nftables, conntrack and NFQUEUE")
+		t.Skip("requires root for docker, network namespaces and BPF")
 	}
 	for _, tool := range []string{"docker", "sha256sum", "jq"} {
 		if _, err := exec.LookPath(tool); err != nil {

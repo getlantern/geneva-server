@@ -1,20 +1,19 @@
-//go:build linux
-
 // Package netdev manages NIC offload features on the steered interface.
 //
-// NFQUEUE delivers packets from the kernel's egress path, where segmentation
-// (GSO/TSO) and checksum offload are still pending: a single "packet" can be a
-// super-segment far larger than the MTU, and its checksum may be a placeholder
-// the NIC would fill in later. Reinjecting such a packet through a raw socket
-// fails or puts a corrupt frame on the wire. Disabling these offloads makes
-// NFQUEUE hand us real, MTU-sized, fully-checksummed packets — the same thing
-// the canonical Geneva engine requires. Enabled fixed segmentation or transmit
-// features remain a hard setup error. Receive checksum verification preserves
-// packet bytes and does not need to be disabled.
+// The eBPF datapath sees packets at tcx, before segmentation on egress and
+// after receive coalescing on ingress: with GSO/TSO or GRO/LRO on, a single
+// "packet" there can be a super-segment far larger than the MTU, which the
+// datapath passes unprocessed. A Geneva strategy acts on the segments that go
+// on the wire, so these offloads are turned off while a strategy serves, and
+// gso_max_segs is lowered to 1: TCP builds super-segments for software GSO
+// even with every offload off. Enabled fixed segmentation or transmit
+// features are a hard setup error.
+// Receive checksum verification preserves packet bytes and stays on.
 package netdev
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -23,18 +22,16 @@ import (
 )
 
 // offloadFeatures are disabled on the steered interface. Segmentation offloads
-// keep packets MTU-sized; transmit checksum/scatter-gather offloads keep
-// checksums real. RX checksum verification leaves the packet checksum intact;
-// virtio NICs may permanently enable it. NFQUEUE completes partial checksums
-// before copying packets because its GSO delivery flag is explicitly cleared.
+// keep packets MTU-sized; TSO also needs scatter-gather and transmit
+// checksumming, which go with it. RX checksum verification leaves the packet
+// checksum intact; virtio NICs may permanently enable it.
 var offloadFeatures = []string{"gso", "tso", "gro", "tx-gre-segmentation", "tx", "sg", "lro", "ufo"}
 
 // restoreOrder re-enables features in dependency order. Segmentation offloads
 // require scatter-gather and tx checksumming, so restoring in the disable order
 // makes the kernel reject `tso on` and `gso on` as unsupported and silently
-// leaves them off. RX remains in the restore order for durable ownership
-// records created by runtimes that disabled receive checksum verification.
-var restoreOrder = []string{"sg", "tx", "rx", "gso", "tso", "gro", "tx-gre-segmentation", "lro", "ufo"}
+// leaves them off.
+var restoreOrder = []string{"sg", "tx", "gso", "tso", "gro", "tx-gre-segmentation", "lro", "ufo"}
 
 // ethtoolNames maps the short feature names used with `ethtool -K` to the long
 // names `ethtool -k` reports state under. Only the features whose state we need
@@ -48,7 +45,6 @@ var ethtoolNames = map[string]string{
 	"lro":                 "large-receive-offload",
 	"sg":                  "scatter-gather",
 	"tx":                  "tx-checksumming",
-	"rx":                  "rx-checksumming",
 	"ufo":                 "udp-fragmentation-offload",
 }
 
@@ -91,13 +87,17 @@ func parseFeatureOutput(out []byte) map[string]featureState {
 }
 
 // Original is the durable set of features which were on before this
-// controller touched the interface. Persisting it before mutation lets a
-// restarted controller restore exactly its own changes without claiming
-// features which an operator had already disabled.
+// controller touched the interface, and the gso_max_segs it lowered.
+// Persisting it before mutation lets a restarted controller restore exactly
+// its own changes without claiming features which an operator had already
+// disabled.
 type Original struct {
 	Interface string   `json:"interface"`
 	Features  []string `json:"features"`
-	skipped   []string
+	// GSOMaxSegs is the interface's gso_max_segs before it was set to 1; 0
+	// when it already was 1.
+	GSOMaxSegs uint32 `json:"gso_max_segs,omitempty"`
+	skipped    []string
 }
 
 // Summary describes what changed, for logging.
@@ -105,17 +105,31 @@ func (o *Original) Summary() string {
 	if o == nil {
 		return "unchanged=[all]"
 	}
-	return fmt.Sprintf("disabled=[%s] unchanged=[%s]",
-		strings.Join(o.Features, " "), strings.Join(o.skipped, " "))
+	gso := "unchanged"
+	if o.GSOMaxSegs > 1 {
+		gso = fmt.Sprintf("%d->1", o.GSOMaxSegs)
+	}
+	return fmt.Sprintf("disabled=[%s] unchanged=[%s] gso_max_segs=%s",
+		strings.Join(o.Features, " "), strings.Join(o.skipped, " "), gso)
 }
 
-// Restore re-enables the features owned by the controller. Failures are collected
-// rather than returned on the first one: a partial restore is better than
-// stopping halfway, and the caller logs rather than aborts — the sidecar is on
-// its way out by the time this runs.
+// Restore re-enables the features owned by the controller. Failures are
+// collected rather than returned on the first one. The ownership record is
+// kept intact on partial failure so a subsequent Disable re-applies every
+// owned setting and a retry can complete restoration.
 func (o *Original) Restore(ctx context.Context, ethtoolPath string) error {
-	if o == nil || len(o.Features) == 0 {
+	if o == nil {
 		return nil
+	}
+	var gsoErr error
+	if o.GSOMaxSegs > 1 {
+		gsoErr = SetGSOMaxSegs(o.Interface, o.GSOMaxSegs)
+	}
+	if len(o.Features) == 0 {
+		if gsoErr == nil {
+			o.GSOMaxSegs = 0
+		}
+		return gsoErr
 	}
 	if ethtoolPath == "" {
 		ethtoolPath = "ethtool"
@@ -133,10 +147,14 @@ func (o *Original) Restore(ctx context.Context, ethtoolPath string) error {
 			failed = append(failed, f)
 		}
 	}
-	o.Features = append(o.Features[:0], failed...)
-	if len(failed) > 0 {
-		return fmt.Errorf("could not re-enable offloads on %s: %s", o.Interface, strings.Join(failed, " "))
+	if len(failed) > 0 || gsoErr != nil {
+		if len(failed) > 0 {
+			return errors.Join(gsoErr, fmt.Errorf("could not re-enable offloads on %s: %s", o.Interface, strings.Join(failed, " ")))
+		}
+		return gsoErr
 	}
+	o.GSOMaxSegs = 0
+	o.Features = o.Features[:0]
 	return nil
 }
 
@@ -144,8 +162,7 @@ func (o *Original) Restore(ctx context.Context, ethtoolPath string) error {
 //
 // Disabled fixed features and unknown features are reported in the returned
 // summary rather than claimed. Enabled fixed features are rejected because
-// NFQUEUE would keep receiving offloaded packets that cannot be reinjected
-// intact.
+// the datapath would keep seeing super-segments it cannot process.
 func Capture(ctx context.Context, ethtoolPath, iface string) (*Original, error) {
 	if ethtoolPath == "" {
 		ethtoolPath = "ethtool"
@@ -167,7 +184,18 @@ func Capture(ctx context.Context, ethtoolPath, iface string) (*Original, error) 
 	if err != nil {
 		return nil, err
 	}
-	return originalFromState(iface, state)
+	o, err := originalFromState(iface, state)
+	if err != nil {
+		return nil, err
+	}
+	segs, err := GSOMaxSegs(iface)
+	if err != nil {
+		return nil, err
+	}
+	if segs > 1 {
+		o.GSOMaxSegs = segs
+	}
+	return o, nil
 }
 
 func originalFromState(iface string, state map[string]featureState) (*Original, error) {
@@ -190,23 +218,24 @@ func originalFromState(iface string, state map[string]featureState) (*Original, 
 // can safely repeat it whether a crash happened before or after the original
 // mutation.
 func (o *Original) Disable(ctx context.Context, ethtoolPath string) error {
-	if o == nil || len(o.Features) == 0 {
+	if o == nil {
 		return nil
+	}
+	for _, f := range o.Features {
+		if !slices.Contains(offloadFeatures, f) {
+			return fmt.Errorf("invalid persisted offload feature %q", f)
+		}
+	}
+	if o.GSOMaxSegs > 1 {
+		if err := SetGSOMaxSegs(o.Interface, 1); err != nil {
+			return err
+		}
 	}
 	if ethtoolPath == "" {
 		ethtoolPath = "ethtool"
 	}
 	var failed []string
 	for _, f := range o.Features {
-		if !slices.Contains(restoreOrder, f) {
-			return fmt.Errorf("invalid persisted offload feature %q", f)
-		}
-		// A persisted record from a runtime that disabled receive checksum
-		// verification stays valid: the feature is left as found and Restore
-		// still re-enables it.
-		if !slices.Contains(offloadFeatures, f) {
-			continue
-		}
 		if err := exec.CommandContext(ctx, ethtoolPath, "-K", o.Interface, f, "off").Run(); err != nil {
 			failed = append(failed, f)
 		}

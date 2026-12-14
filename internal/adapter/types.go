@@ -37,7 +37,7 @@ const (
 // and every published artifact stays valid across the upgrade. Bump it only
 // when the same DNA could behave differently: a grammar change, different
 // engine semantics, or different action behavior.
-const RuntimeVersionGeneva = "0.0.4"
+const RuntimeVersionGeneva = "0.0.5"
 
 type Descriptor struct {
 	AdapterProtocol    Version  `json:"adapter_protocol"`
@@ -168,13 +168,6 @@ func (a *Artifact) UnmarshalJSON(data []byte) error {
 	}
 	*a = decoded
 	return nil
-}
-
-// Deployment is internal-only compatibility state. Generic callers never
-// provide numeric generations.
-type Deployment struct {
-	Generation uint32   `json:"generation"`
-	Identity   Identity `json:"identity"`
 }
 
 type Status struct {

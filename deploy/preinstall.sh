@@ -1,8 +1,8 @@
 #!/bin/sh
 # Create the unprivileged account the systemd unit runs as. The sidecar needs
-# CAP_NET_ADMIN/CAP_NET_RAW, not root, so the unit sets User=geneva-server and
-# systemd delivers the two capabilities as ambient — which only works if the
-# account exists before the unit is started.
+# CAP_BPF/CAP_PERFMON/CAP_NET_ADMIN, not root, so the unit sets
+# User=geneva-server and systemd delivers the three capabilities as ambient —
+# which only works if the account exists before the unit is started.
 #
 # Runs before the files are unpacked so the /etc/geneva-server group ownership
 # in the package's file_info resolves.
